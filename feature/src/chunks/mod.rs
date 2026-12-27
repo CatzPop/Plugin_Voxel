@@ -1677,6 +1677,9 @@ pub struct ChunkWorld {
     last_groups: Option<DrawGroups>,
     /// The sun's occlusion by the terrain, once drawn (`draw_sun_occlusion`).
     sun_occlusion: Option<SunOcclusion>,
+    /// Where its graph's pages are found ([`ChunkWorld::share_sun_pages`];
+    /// its own for a world no graph holds).
+    sun_pages: helio_light_api::SunPagesSlot,
     targets: Option<Targets>,
     /// The primary trace's repeats a draw (`set_trace_rounds`: timing it).
     rounds: u32,
@@ -2576,6 +2579,7 @@ impl ChunkWorld {
             atmosphere_frame: None,
             last_groups: None,
             sun_occlusion: None,
+            sun_pages: Default::default(),
             targets: None,
             rounds: 1,
             debug_pixel: None,
@@ -4970,7 +4974,7 @@ impl ChunkWorld {
     pub fn submitted(&mut self) {
         // The sun's occlusion requests just copied: mapped.
         if let Some(o) = &mut self.sun_occlusion {
-            o.pages.submitted();
+            o.pages.lock().submitted();
         }
         self.gpu_cache.end_frame();
         self.uploads.end_frame();
@@ -5111,11 +5115,12 @@ impl ChunkWorld {
         self.drawable
             && self.residency_settled()
             && self.sun_occlusion.as_ref().is_none_or(|o| {
-                let s = o.pages.stats();
+                let pages = o.pages.lock();
+                let s = pages.stats();
                 // The stats of a plan made for the settled residency (the
                 // planner runs a frame or more behind): an earlier plan's
                 // have not queued the coarse pages a settled cut retraces.
-                (o.pages.stats_current() && s.missing == 0 && s.stale == 0 && s.coarse == 0)
+                (pages.stats_current() && s.missing == 0 && s.stale == 0 && s.coarse == 0)
                     || s.out_of_pages
                     || o.settled_since
                         .is_some_and(|f| o.drawn_frame + 1 >= f + PAGES_SETTLE_FRAMES)
@@ -6093,7 +6098,7 @@ impl ChunkWorld {
         let settled = self.residency_settled();
         let o = self
             .sun_occlusion
-            .get_or_insert_with(|| SunOcclusion::new(&self.device, voxel));
+            .get_or_insert_with(|| SunOcclusion::new(&self.device, voxel, &self.sun_pages));
         let mut job = sun_pages::PlanJob {
             frame,
             eye,
@@ -6116,7 +6121,7 @@ impl ChunkWorld {
             refined,
         };
         // The pages asked for, back.
-        o.pages.read_requests(&mut job.asked);
+        o.pages.lock().read_requests(&mut job.asked);
         let mut laps = [
             self.occluder_ms,
             clock.elapsed().as_secs_f64() * 1e3,
@@ -6131,10 +6136,11 @@ impl ChunkWorld {
         // made from earlier frames' is traced if it is done (made while the
         // last frame recorded: the frame never waits for it).
         job.frame = frame + 1;
-        let fill = o.pages.plan(job);
+        let mut pages = o.pages.lock();
+        let fill = pages.plan(job);
         let volumes = &self.volumes;
-        o.pages
-            .place(|v| Some(page_pose(&volumes[usize::from(v)].as_ref()?.transform)));
+        pages.place(|v| Some(page_pose(&volumes[usize::from(v)].as_ref()?.transform)));
+        drop(pages);
         laps[2] = clock.elapsed().as_secs_f64() * 1e3;
         // Room in the ring for every view's every volume.
         let passes = (fill.windows.len() * self.volumes.iter().flatten().count()) as u64;
@@ -6151,12 +6157,15 @@ impl ChunkWorld {
                 .as_mut()
                 .unwrap()
                 .pages
+                .lock()
                 .traced(window, near);
         }
         laps[3] = clock.elapsed().as_secs_f64() * 1e3;
         // The pages' tables, near planes, frame and request buffer.
         let o = self.sun_occlusion.as_mut().unwrap();
-        o.pages.upload(encoder, &self.uploads, &fill, eye, frame);
+        o.pages
+            .lock()
+            .upload(encoder, &self.uploads, &fill, eye, frame);
         self.uploads.flush();
         // The render thread's CPU time, by part (the update's occluder
         // boxes; readback; handing over and taking plans; recording;
@@ -6164,7 +6173,8 @@ impl ChunkWorld {
         // the planner's on its thread; with HELIO_SUN_PAGES_LOG, the frames
         // that traced pages.
         laps[4] = clock.elapsed().as_secs_f64() * 1e3;
-        let stats = o.pages.stats_mut();
+        let mut pages = o.pages.lock();
+        let stats = pages.stats_mut();
         stats.cpu_ms = laps[4] + laps[0];
         stats.cpu_parts = [
             laps[0],
@@ -6176,13 +6186,13 @@ impl ChunkWorld {
         if let Some(parts) = fill.planner_parts {
             stats.planner_ms = parts.iter().sum();
         }
-        let stats = o.pages.stats();
+        let stats = pages.stats();
         let parts = fill.planner_parts;
         if std::env::var_os("HELIO_SUN_PAGES_LOG").is_some() && parts.is_some() && stats.traced > 0
         {
             let line = format!(
                 "SUNPAGES frame {frame}: {stats:?}, lod_bias {}, planner parts {parts:?}",
-                o.pages.lod_bias()
+                pages.lod_bias()
             );
             // Asked for by hand: shown also where no logger takes it (tests,
             // examples).
@@ -6195,6 +6205,7 @@ impl ChunkWorld {
                 }
             }
         }
+        drop(pages);
         stamp(self, encoder, 13);
     }
 
@@ -6277,9 +6288,12 @@ impl ChunkWorld {
     ) -> f64 {
         use helio_light_api::{SUN_OCCLUSION_ATLAS_PAGES, SUN_OCCLUSION_PAGE};
         let o = self.sun_occlusion.as_ref().unwrap();
-        let e = o.pages.current().unwrap();
+        let (e, texel) = {
+            let pages = o.pages.lock();
+            let e = *pages.current().unwrap();
+            (e, pages.texel(usize::from(window.level)))
+        };
         let [_, down, forward] = e.axes;
-        let texel = o.pages.texel(usize::from(window.level));
         let page_m = f64::from(SUN_OCCLUSION_PAGE) * texel;
         let side = f64::from(OCCLUSION_VIEW) * texel;
         let lo = window.origin.map(|p| f64::from(p) * page_m);
@@ -6306,7 +6320,7 @@ impl ChunkWorld {
             height: SUN_OCCLUSION_PAGE,
             depth_or_array_layers: 1,
         };
-        let Some((near, far)) = self.occlusion_depths(e, lo, hi) else {
+        let Some((near, far)) = self.occlusion_depths(&e, lo, hi) else {
             // Nothing under it: pages of no occluder.
             for &(_, physical) in &window.pages {
                 encoder.copy_buffer_to_texture(
@@ -6436,7 +6450,17 @@ impl ChunkWorld {
     /// What the sun's occlusion pages did in the last
     /// [`Self::draw_sun_occlusion`].
     pub fn sun_page_stats(&self) -> Option<SunPageStats> {
-        self.sun_occlusion.as_ref().map(|o| o.pages.stats())
+        self.sun_occlusion.as_ref().map(|o| o.pages.lock().stats())
+    }
+
+    /// Takes the sun's pages from `slot`, the graph's, so whatever else
+    /// fills pages there fills the same ones. Pages the world already holds
+    /// go with it (a rebuilt graph).
+    pub fn share_sun_pages(&mut self, slot: &helio_light_api::SunPagesSlot) {
+        self.sun_pages = slot.clone();
+        if let Some(o) = &self.sun_occlusion {
+            slot.adopt(&o.pages);
+        }
     }
 
     /// The sun's occlusion as published, read back (diagnostics and tests;
@@ -7223,7 +7247,7 @@ impl ChunkWorld {
             let voxel = self.volumes[usize::from(primary)]
                 .as_ref()
                 .map_or(1.0, |v| v.grid.voxel_size());
-            self.sun_occlusion = Some(SunOcclusion::new(&self.device, voxel));
+            self.sun_occlusion = Some(SunOcclusion::new(&self.device, voxel, &self.sun_pages));
         }
         let eye_index = eye_index.min(1);
         let sky_reach = self.own_sky_reach(self.sky_reach);

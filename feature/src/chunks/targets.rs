@@ -1,6 +1,6 @@
 use super::{sun_pages, DrawParams, CHUNKS_START, CULL_BYTES, MAX_VOLUMES};
 use glam::{DVec3, Mat4, Vec2, Vec3};
-use helio_light_api::SunPageManager;
+use helio_light_api::{SunPages, SunPagesSlot};
 
 /// A sun occlusion trace view's side in texels (`sun_pages::VIEW_PAGES`
 /// pages).
@@ -15,7 +15,7 @@ pub(super) const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth3
 
 /// The sun's occlusion by the terrain (`ChunkWorld::draw_sun_occlusion`,
 /// `helio_light_api::sun_occlusion`): what fills the pages given by their
-/// manager (`helio_light_api::SunPageManager`, which holds the atlas, the
+/// pages' manager (`helio_light_api::SunPages`, the graph's: the atlas, the
 /// tables, the requests and the planner): the trace views' own buffers
 /// (their volumes' parameters a pass each in a ring, copied in order into
 /// each volume's sun view; the ring's room in passes) and targets.
@@ -31,7 +31,7 @@ pub(super) struct SunOcclusion {
     /// A page of zeros: pages with no terrain under them.
     pub(super) empty: wgpu::Buffer,
     /// The pages: which to trace, where each sits, what readers see.
-    pub(super) pages: SunPageManager,
+    pub(super) pages: SunPages,
     /// The last frame drawn, and the frame since which the residency has
     /// been settled (`ChunkWorld::settled`).
     pub(super) drawn_frame: u64,
@@ -39,7 +39,7 @@ pub(super) struct SunOcclusion {
 }
 
 impl SunOcclusion {
-    pub(super) fn new(device: &wgpu::Device, voxel: f64) -> Self {
+    pub(super) fn new(device: &wgpu::Device, voxel: f64, slot: &SunPagesSlot) -> Self {
         use helio_light_api as so;
         let buffer = |label: &str, size: u64, usage: wgpu::BufferUsages| {
             device.create_buffer(&wgpu::BufferDescriptor {
@@ -65,7 +65,7 @@ impl SunOcclusion {
                 u64::from(so::SUN_OCCLUSION_PAGE * so::SUN_OCCLUSION_PAGE * 4),
                 wgpu::BufferUsages::COPY_SRC,
             ),
-            pages: SunPageManager::new(device, "voxel", voxel),
+            pages: slot.for_terrain(device, voxel),
             drawn_frame: 0,
             settled_since: None,
         }
