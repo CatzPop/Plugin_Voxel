@@ -7779,6 +7779,45 @@ fn a_turned_suns_disc_is_still_answered_by_the_pages() {
     );
 }
 
+/// A turned sun's pages answer toward its disc only: under a disc of no
+/// width, rays toward the sun the epoch was traced for are walked once the
+/// sun has turned from it, and rays toward the sun now are still the pages'.
+#[test]
+fn a_turned_suns_pages_do_not_answer_toward_the_epochs_sun() {
+    let Some(gpu) = gpu() else { return };
+    let (mut world, planet, view, eye, ground) = forest_ground(gpu, 0.0, false);
+    let before = epoch_sun(&world);
+    let up = eye.normalize();
+    let axis = before.cross(up).normalize();
+    let turned = glam::DQuat::from_axis_angle(axis, 0.0018).mul_vec3(before);
+    world.sun = turned.as_vec3();
+    world.frame(gpu, &planet, &view, None);
+    assert!(
+        epoch_sun(&world).distance(before) < 1e-6,
+        "the turn started a new epoch"
+    );
+    let partly = |dir: DVec3| {
+        let rays: Vec<SceneRay> = ground
+            .iter()
+            .map(|&(p, n)| {
+                let mut r = leaving(eye, p, n, dir, 1.0);
+                r.cone = SceneRay::cone(0.25, 0.0, helio_frame_api::rays::stream::MASK_ALL);
+                r
+            })
+            .collect();
+        common::trace_stream(gpu, &world.chunks, RayClass::Occlusion, eye, &rays, None, 0)
+            .0
+            .iter()
+            .filter(|h| h.t < 0.0 && h.through()[0] < 1.0)
+            .count()
+    };
+    assert!(
+        partly(turned) > 0,
+        "the pages answered no ray toward the sun"
+    );
+    assert_eq!(partly(before), 0, "pages answered rays off the sun's disc");
+}
+
 /// Item 4. Rays of the pixels' visibility (`ORIGIN_SURFACE`) mark the pages
 /// they read, one ray in four a frame, at the level their width reads
 /// (`paged_occlusion`: texels at most half the width): metre-wide ones from
