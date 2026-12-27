@@ -63,7 +63,8 @@ fn is_ready(world: &World, place: DVec3) -> bool {
 
 /// Ask for `place` until it is ready, with `meanwhile` after each time.
 fn wait(world: &mut World, place: DVec3, mut meanwhile: impl FnMut(&mut World)) {
-    let deadline = Instant::now() + Duration::from_secs(60);
+    // Less than the time after which a place counts as ready without its ground.
+    let deadline = Instant::now() + Duration::from_secs(20);
     while !is_ready(world, place) {
         assert!(Instant::now() < deadline, "{place} never got ready");
         meanwhile(world);
@@ -149,6 +150,27 @@ fn every_terrain_at_the_place_counts() {
     assert_eq!(blocks_around(&world, PLACE).0, 0);
 }
 
+#[test]
+fn many_places_are_ready_at_the_same_time() {
+    let (mut world, _) = flat();
+    settle(&mut world);
+    let places: Vec<DVec3> = (0..20)
+        .map(|n| PLACE + DVec3::X * 2.5 * f64::from(n))
+        .collect();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        // All are asked each time, as many scripts would.
+        let ready = places.iter().filter(|place| is_ready(&world, **place));
+        if ready.count() == places.len() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "they never got ready together");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let loading = places.iter().map(|place| blocks_around(&world, *place).0);
+    assert_eq!(loading.sum::<usize>(), 0);
+}
+
 /// Another world in its place has other ground, whatever was ready before.
 #[test]
 fn a_rebuilt_terrain_is_made_again() {
@@ -159,8 +181,10 @@ fn a_rebuilt_terrain_is_made_again() {
         .get_mut::<VoxelTerrainComponent>(terrain)
         .unwrap()
         .seed += 1;
+    VoxelWorlds::default().step(&mut world);
+    assert!(!is_ready(&world, PLACE), "other ground is being built");
     settle(&mut world);
-    assert!(!is_ready(&world, PLACE));
+    assert!(!is_ready(&world, PLACE), "its ground is not made");
     wait(&mut world, PLACE, |_| {});
     assert_eq!(blocks_around(&world, PLACE).0, 0);
 }

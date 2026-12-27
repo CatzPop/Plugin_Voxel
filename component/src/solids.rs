@@ -432,8 +432,11 @@ pub(crate) fn coming(world: &World, entity: Entity, terrain: &VoxelTerrainCompon
 }
 
 /// The scene's enabled terrains (`SolidsRegistration::sources`). One whose
-/// first world is still being built is there, and does not know yet; one
-/// whose world cannot be built is not.
+/// first world is still being built is there, and does not know yet, also while
+/// its edits' file is late ([`TerrainWorld::has_failed`]); one whose world cannot
+/// be built is not.
+///
+/// [`TerrainWorld::has_failed`]: crate::runtime::TerrainWorld::has_failed
 pub fn sources(world: &World, out: &mut Vec<PlacedSource>) {
     for (entity, terrain) in world.query::<&VoxelTerrainComponent>() {
         if !terrain.enabled || !pulsar_scene_model::attachments::is_enabled(world, entity) {
@@ -443,7 +446,7 @@ pub fn sources(world: &World, out: &mut Vec<PlacedSource>) {
             Some(runtime) => {
                 let planet = runtime.world();
                 if planet.is_none() {
-                    if runtime.error().is_some() {
+                    if runtime.has_failed() {
                         continue;
                     }
                     runtime.solids().expect(coming(world, entity, terrain));

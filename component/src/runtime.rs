@@ -128,6 +128,21 @@ struct State {
     rejected: Option<(Option<WorldTarget>, String)>,
     /// When the target that failed is worth building again.
     again: Option<Instant>,
+    /// Since when builds fail for an edits' file that is not there or not
+    /// whole. It stays while the build is tried again.
+    late_since: Option<Instant>,
+    /// The terrain describes other ground than the world shown has.
+    other_ground: bool,
+}
+
+impl State {
+    /// [`TerrainWorld::has_failed`].
+    fn has_failed(&self) -> bool {
+        match self.late_since {
+            Some(since) => since.elapsed() >= crate::area_ready::LONGEST,
+            None => self.rejected.is_some(),
+        }
+    }
 }
 
 /// What the runtime asks of the drawn world, and the answers in hand.
@@ -412,10 +427,19 @@ impl TerrainWorld {
             .map(|(_, error)| error.clone())
     }
 
-    /// Whether the terrain's latest description has no world ([`Self::error`]
-    /// says why).
+    /// Whether the terrain's latest description has no world and none is
+    /// expected ([`Self::error`] says why). A world whose edits' file is late is
+    /// expected for [`LONGEST`](crate::area_ready::LONGEST), since the file may
+    /// never come. It is still tried again after that.
     pub(crate) fn has_failed(&self) -> bool {
-        lock(&self.state).rejected.is_some()
+        lock(&self.state).has_failed()
+    }
+
+    /// Whether a world with other ground is to take the place of the one shown.
+    /// Edits do not count: a place where somebody digs would never be ready.
+    pub(crate) fn is_replacing(&self) -> bool {
+        let state = lock(&self.state);
+        state.other_ground && !state.has_failed()
     }
 
     /// Whether a world is being built.
@@ -469,8 +493,11 @@ impl TerrainWorld {
     /// (the next step asks again if it changed meanwhile) or failed.
     fn want(&self, target: WorldTarget) {
         let mut state = lock(&self.state);
+        let shown = state.shown.as_ref();
+        state.other_ground = shown.is_some_and(|b| b.target.source != target.source);
         if state.shown.as_ref().is_some_and(|b| b.target == target) {
             state.rejected = None;
+            state.late_since = None;
             return;
         }
         if state.building.is_some()
@@ -500,7 +527,9 @@ impl TerrainWorld {
 
     /// The terrain's description is invalid: the world shown stays.
     fn reject(&self, error: String) {
-        lock(&self.state).rejected = Some((None, error));
+        let mut state = lock(&self.state);
+        state.late_since = None;
+        state.rejected = Some((None, error));
     }
 
     /// Take the builds that landed. Returns whether any did.
@@ -525,6 +554,7 @@ impl TerrainWorld {
         // good.
         if landed.is_empty() {
             if state.building.take().is_some() {
+                state.late_since = None;
                 state.rejected = Some((None, BUILDER_STOPPED.into()));
             }
             return false;
@@ -535,6 +565,7 @@ impl TerrainWorld {
             match result.built {
                 Ok((world, applied)) => {
                     state.rejected = None;
+                    state.late_since = None;
                     match self.queries.get() {
                         Some(queries) => queries.publish(world.planet.clone()),
                         None => {
@@ -552,6 +583,8 @@ impl TerrainWorld {
                 }
                 Err(failed) => {
                     state.again = failed.again.then(|| Instant::now() + AGAIN);
+                    let since = state.late_since;
+                    state.late_since = failed.again.then(|| since.unwrap_or_else(Instant::now));
                     state.rejected = Some((Some(result.target), failed.reason));
                 }
             }
@@ -1085,6 +1118,56 @@ mod tests {
         land(&world);
         assert_eq!(world.error().as_deref(), Some("seed 2 refused"));
         assert_eq!(builds.load(std::sync::atomic::Ordering::Relaxed), 2);
+    }
+
+    /// Edits whose file is late are waited for, also between two tries, but not
+    /// for ever.
+    #[test]
+    fn a_world_whose_edits_are_late_has_not_failed_yet() {
+        let world = TerrainWorld::built_by(|_, _| {
+            Err(Failed {
+                reason: "no file".into(),
+                again: true,
+            })
+        });
+        world.want(target(1));
+        land(&world);
+        let first = lock(&world.state).late_since;
+        assert!(first.is_some() && world.error().is_some() && !world.has_failed());
+        // The next try fails too: it is as late as before.
+        lock(&world.state).rejected = None;
+        world.want(target(1));
+        assert!(world.building() && !world.has_failed());
+        land(&world);
+        assert_eq!(lock(&world.state).late_since, first);
+        let long_ago = Instant::now().checked_sub(crate::area_ready::LONGEST);
+        lock(&world.state).late_since = Some(long_ago.expect("the clock runs for longer"));
+        assert!(world.has_failed());
+    }
+
+    /// Other ground on its way is told apart from edits, and ends when it does
+    /// not build.
+    #[test]
+    fn other_ground_is_on_its_way_until_it_is_there_or_fails() {
+        let world =
+            TerrainWorld::built_by(|target, base| match target.source.recipe.terrain.seed {
+                3 => Err("refused".to_owned().into()),
+                _ => build(target, base),
+            });
+        world.want(target(1));
+        assert!(!world.is_replacing(), "there is no ground to replace");
+        land(&world);
+        world.want(target(1));
+        assert!(!world.is_replacing());
+        world.want(target(2));
+        assert!(world.is_replacing());
+        land(&world);
+        world.want(target(2));
+        assert!(!world.is_replacing(), "it is there");
+        world.want(target(3));
+        assert!(world.is_replacing());
+        land(&world);
+        assert!(!world.is_replacing(), "it does not come");
     }
 
     /// A builder that is gone with a build in hand is reported: the terrain

@@ -3,13 +3,14 @@
 //!
 //! Physics makes a terrain's colliders around bodies only, from the bricks the
 //! world's queries keep ([`crate::solids`]), and holds a body until they are
-//! there. A place nobody is at yet has no such bricks, so asking for it here
+//! there, for 30 s at most. A place nobody is at yet has no such bricks, so asking for it here
 //! has them made: the first body to arrive finds its ground.
 //!
 //! The answer is about the ground within `REACH` of the place. It leaves out
 //! what lies further away, how the ground looks, the rocks of asteroid fields
 //! and what fell off a terrain. A place high above the ground is ready, and a
-//! body that falls from it is held near the ground as any other is.
+//! body that falls from it is held near the ground as any other is. Edits that
+//! arrive later, from another player for one, change ground that was ready.
 
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -34,15 +35,23 @@ const REACH: f64 = 4.0;
 /// Metres a place may be from one that was looked at and count as the same.
 const SLACK: f64 = 1.0;
 
-/// How long the ground of a place may take. Physics lets a body go on without
-/// its ground after the same time.
-const LONGEST: Duration = Duration::from_secs(30);
+/// How long the ground of a place, or the file of a terrain's edits, may take.
+/// The place counts as ready after it, so that nobody waits for ever. Only the
+/// log says so: `AreaReadyRegistration` has no answer for "it will not come".
+/// Physics holds a body that goes there for as long again, then lets it fall.
+pub(crate) const LONGEST: Duration = Duration::from_secs(30);
 
-/// Places one terrain remembers. A guess at more than are waited for at once:
-/// one that was forgotten only has its bricks listed again.
-const REMEMBERED: usize = 16;
+/// How long a place is remembered after it was last asked for. A guess: whoever
+/// waits asks every tick, and one who comes back later starts a new wait.
+const REMEMBERED: Duration = Duration::from_secs(5);
 
-/// The places of one terrain that were asked for, the oldest first.
+/// Bricks of a place that are asked for at a time, so that what physics needs
+/// under a body waits for these and not for the whole place. A guess. Past 64
+/// wanted bricks the queries make those they have sorted before any that is
+/// asked for later. Several places at once may still get there together.
+const AT_ONCE: usize = 32;
+
+/// The places of one terrain that were asked for lately.
 #[derive(Default)]
 pub(crate) struct Areas(Mutex<Vec<Area>>);
 
@@ -57,6 +66,8 @@ struct Area {
     local: DVec3,
     /// When it was first asked for.
     since: Instant,
+    /// When it was last asked for.
+    asked: Instant,
     /// The bricks that are not made yet.
     missing: Vec<BrickKey>,
 }
@@ -75,11 +86,13 @@ impl Area {
         };
         let above: Vec<BrickKey> = bricks.iter().map(above).collect();
         bricks.extend(above);
+        let now = Instant::now();
         Self {
             recipe: planet.recipe_fingerprint(),
             place,
             local,
-            since: Instant::now(),
+            since: now,
+            asked: now,
             missing: bricks.into_iter().collect(),
         }
     }
@@ -88,8 +101,9 @@ impl Area {
 impl Areas {
     /// Whether the ground of `planet` around `place` is made, which is at
     /// `local` in its frame. What is not made is asked for. The bricks of a
-    /// place are listed once, which locates some thousand points on the grid;
-    /// asking again allocates nothing.
+    /// place are listed once, on this thread: that locates some thousand points
+    /// on the grid at 0.1 m voxels and about four times as many at half of that.
+    /// Asking again allocates nothing.
     fn is_made(&self, queries: &WorldQueries, planet: &Planet, place: DVec3, local: DVec3) -> bool {
         let recipe = planet.recipe_fingerprint();
         // The queries take over another world a few milliseconds after it is
@@ -98,27 +112,28 @@ impl Areas {
             return false;
         }
         let mut areas = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        areas.retain(|area| area.recipe == recipe);
+        areas.retain(|area| area.recipe == recipe && area.asked.elapsed() < REMEMBERED);
         // Ground may pass under the same place faster than it is made. What was
-        // asked for there first is finished, or it would never be ready.
+        // asked for there first is finished, or it would never be ready. The
+        // answer is then about the ground that was there at the first ask: a
+        // source that is to stay over one spot has to move with the ground.
         let known = areas.iter().position(|area| {
             area.local.distance(local) <= SLACK || area.place == place && !area.missing.is_empty()
         });
         let index = known.unwrap_or_else(|| {
-            if areas.len() == REMEMBERED {
-                areas.remove(0);
-            }
             areas.push(Area::new(planet, place, local));
             areas.len() - 1
         });
         let area = &mut areas[index];
+        area.asked = Instant::now();
         if area.missing.is_empty() {
             return true;
         }
-        queries.want_missing(&mut area.missing);
+        queries.want_missing(&mut area.missing, AT_ONCE);
         if !area.missing.is_empty() && area.since.elapsed() >= LONGEST {
             tracing::warn!(
-                "the ground at {place} is not made after {LONGEST:?}: nobody waits for it any more"
+                "the ground at {place} is not made after {LONGEST:?}: the place counts as ready \
+                 without it, and a body there may fall"
             );
             area.missing.clear();
         }
@@ -127,7 +142,7 @@ impl Areas {
 }
 
 /// Whether every terrain has made the ground around `source`
-/// (`AreaReadyRegistration::is_ready`). It is where no terrain is.
+/// (`AreaReadyRegistration::is_ready`). True where there is no terrain.
 pub fn is_ready(world: &World, source: &StreamingSource) -> bool {
     let place = DVec3::from_array(source.position);
     let terrains = world.query::<&VoxelTerrainComponent>();
@@ -157,9 +172,13 @@ fn is_ground_ready(
         return !crate::world::is_generated(terrain) || !may_come(world, entity, terrain, place);
     };
     let (Some(planet), Some(queries)) = (runtime.world(), runtime.queries()) else {
-        // A world that does not build never comes.
+        // One that does not build holds nobody up.
         return runtime.has_failed() || !may_come(world, entity, terrain, place);
     };
+    // What is shown is about to go.
+    if runtime.is_replacing() {
+        return !may_come(world, entity, terrain, place);
+    }
     let local = at.to_local(place);
     if planet.grid().radial(local) > planet.outer_radius() + REACH {
         return true;
@@ -171,4 +190,67 @@ fn is_ground_ready(
 /// built.
 fn may_come(world: &World, entity: Entity, terrain: &VoxelTerrainComponent, place: DVec3) -> bool {
     coming(world, entity, terrain).meets(&Region::around(place, DVec3::splat(REACH)))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use helio_voxel_world::PlanetRecipe;
+
+    use super::*;
+
+    /// A planet, its queries and a place on its ground.
+    fn planet() -> (Arc<Planet>, WorldQueries, DVec3) {
+        let planet = Arc::new(Planet::new(PlanetRecipe::default()).unwrap());
+        let queries = WorldQueries::new(planet.clone(), 1);
+        let ground = planet.surface_point(DVec3::Y, 1.0);
+        (planet, queries, ground)
+    }
+
+    /// What physics asks for meanwhile has to get its turn.
+    #[test]
+    fn a_place_asks_for_a_few_bricks_at_a_time() {
+        let (planet, queries, place) = planet();
+        let areas = Areas::default();
+        assert!(!areas.is_made(&queries, &planet, place, place));
+        assert!(areas.0.lock().unwrap()[0].missing.len() > 2 * AT_ONCE);
+        assert!(queries.loading() <= AT_ONCE);
+    }
+
+    /// However many places are waited for in turn, the bricks of each are
+    /// listed once and its time goes on.
+    #[test]
+    fn many_places_are_remembered_together() {
+        let (planet, queries, place) = planet();
+        let areas = Areas::default();
+        let ask = || {
+            for n in 0..20 {
+                let place = place + DVec3::X * 50.0 * f64::from(n);
+                areas.is_made(&queries, &planet, place, place);
+            }
+            let areas = areas.0.lock().unwrap();
+            areas.iter().map(|area| area.since).collect::<Vec<_>>()
+        };
+        let first = ask();
+        assert_eq!(first.len(), 20);
+        assert_eq!(ask(), first);
+    }
+
+    /// The time a place was given does not run while nobody waits for it.
+    #[test]
+    fn a_place_asked_for_again_later_starts_a_new_wait() {
+        let (planet, queries, place) = planet();
+        let areas = Areas::default();
+        areas.is_made(&queries, &planet, place, place);
+        let long_ago = Instant::now().checked_sub(LONGEST);
+        let long_ago = long_ago.expect("the clock runs for longer");
+        {
+            let mut areas = areas.0.lock().unwrap();
+            (areas[0].since, areas[0].asked) = (long_ago, long_ago);
+        }
+        areas.is_made(&queries, &planet, place, place);
+        let areas = areas.0.lock().unwrap();
+        assert!(areas.len() == 1 && areas[0].since > long_ago);
+    }
 }

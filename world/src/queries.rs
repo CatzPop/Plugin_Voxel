@@ -948,20 +948,22 @@ impl WorldQueries {
     pub fn resident_within(&self, center: DVec3, radius: f64) -> bool {
         let keys = region(&self.planet(), center, radius);
         let mut missing: Vec<BrickKey> = keys.into_iter().collect();
-        self.want_missing(&mut missing);
+        self.want_missing(&mut missing, usize::MAX);
         missing.is_empty()
     }
 
-    /// Take the resident bricks out of `keys` and ask for the others. For
-    /// whoever waits for the same bricks for many frames: listing them
-    /// ([`region`]) costs far more than this does.
-    pub fn want_missing(&self, keys: &mut Vec<BrickKey>) {
+    /// Take the resident bricks out of `keys` and ask for the first `at_once`
+    /// of the others. For whoever waits for the same bricks for many frames:
+    /// listing them ([`region`]) costs far more than this does. Where nothing
+    /// is in focus, bricks are made about in the order they are asked for, so a
+    /// long list asked for whole keeps everybody else waiting.
+    pub fn want_missing(&self, keys: &mut Vec<BrickKey>, at_once: usize) {
         {
             let bricks = self.shared.bricks.read().expect("bricks");
             keys.retain(|key| !bricks.contains_key(key));
         }
         if !keys.is_empty() {
-            self.want(keys);
+            self.want(&keys[..keys.len().min(at_once)]);
         }
     }
 
