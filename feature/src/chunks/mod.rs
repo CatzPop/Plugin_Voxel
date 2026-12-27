@@ -3625,7 +3625,7 @@ impl ChunkWorld {
     /// eye; without this it kept the cut it had and never streamed again.
     fn restart_planner(&mut self) {
         self.planner_restarts += 1;
-        eprintln!(
+        log::warn!(
             "VOXEL warning: the residency planner is started again ({} of {MAX_PLANNER_RESTARTS}); the terrain streams in anew",
             self.planner_restarts
         );
@@ -6180,10 +6180,20 @@ impl ChunkWorld {
         let parts = fill.planner_parts;
         if std::env::var_os("HELIO_SUN_PAGES_LOG").is_some() && parts.is_some() && stats.traced > 0
         {
-            eprintln!(
+            let line = format!(
                 "SUNPAGES frame {frame}: {stats:?}, lod_bias {}, planner parts {parts:?}",
                 o.pages.lod_bias()
             );
+            // Asked for by hand: shown also where no logger takes it (tests,
+            // examples).
+            if log::log_enabled!(log::Level::Info) {
+                log::info!("{line}");
+            } else {
+                #[allow(clippy::print_stderr)]
+                {
+                    eprintln!("{line}");
+                }
+            }
         }
         stamp(self, encoder, 13);
     }
