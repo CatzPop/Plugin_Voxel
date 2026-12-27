@@ -516,7 +516,7 @@ not evicted before it is gone.
    (`RayClass::Occlusion`), which the terrain answers as one tracer among
    the others ([Ray streams](#ray-streams)): the sun's rays from the sun's
    occlusion pages where they are resident, else by a walk; a local light's
-   by a walk. The pages (`sun_pages.rs`) are traced before the draw
+   by a walk. The pages (planned by the lights' `helio_light_api::sun_pages`) are traced before the draw
    (`draw_sun_occlusion`), at most 48 a frame, and asked for by the frame's
    own pixels.
 4. **Shading normals** (`shade_normals`): the normal each hit is lit with

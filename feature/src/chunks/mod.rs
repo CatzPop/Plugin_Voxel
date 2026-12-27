@@ -16,11 +16,11 @@ pub mod classify;
 mod cut;
 mod drawn;
 mod kernels;
-mod sun_pages;
 mod targets;
 mod tops;
 mod volumes;
 use brick_cache::{BrickCache, BRICK_BYTES};
+use helio_light_api::sun_pages;
 pub use sun_pages::SunPageStats;
 use targets::{
     params_ring, view, SunOcclusion, TraceTextures, ViewBuffers, DEPTH_FORMAT,
@@ -1026,6 +1026,11 @@ fn footprint_corners(grid: &Grid, fp: Footprint, heights: [f64; 2]) -> [DVec3; 8
             ],
         )
     })
+}
+
+/// A volume's placement as the sun pages' planner takes it.
+fn page_pose(t: &crate::volume::VolumeTransform) -> sun_pages::PagePose {
+    sun_pages::PagePose::new(t.position, t.rotation)
 }
 
 /// The world box (axis-aligned) holding box `b` of a volume placed by
@@ -4644,7 +4649,7 @@ impl ChunkWorld {
                     let side = f64::from(CHUNK) * f64::from(key.level).exp2();
                     let lo = f64::from(key.cz) * side;
                     self.occluder_changes.push(sun_pages::ChangedBox {
-                        volume: key.volume,
+                        volume: Some(key.volume),
                         corners: footprint_corners(&vol.grid, key.footprint(), [lo, lo + side]),
                         off: f64::INFINITY,
                     });
@@ -4678,7 +4683,7 @@ impl ChunkWorld {
                     let off = cells.max(f64::from(canopy));
                     let (lo, hi) = (lo - off, hi + off);
                     self.occluder_refined.push(sun_pages::ChangedBox {
-                        volume: fp.volume,
+                        volume: Some(fp.volume),
                         corners: footprint_corners(&vol.grid, fp, [lo, hi]),
                         off: off * vol.grid.voxel_size(),
                     });
@@ -6123,7 +6128,7 @@ impl ChunkWorld {
                 .flatten()
                 .map(|v| sun_pages::Placed {
                     volume: v.index,
-                    transform: v.transform,
+                    transform: page_pose(&v.transform),
                     radius: v.bounds,
                 })
                 .collect(),
@@ -6181,7 +6186,7 @@ impl ChunkWorld {
             .map_or_else(Default::default, |p| (p.windows, p.rows, Some(p.parts)));
         let volumes = &self.volumes;
         o.pages
-            .place(|v| Some(volumes[usize::from(v)].as_ref()?.transform));
+            .place(|v| Some(page_pose(&volumes[usize::from(v)].as_ref()?.transform)));
         laps[2] = clock.elapsed().as_secs_f64() * 1e3;
         // Room in the ring for every view's every volume.
         let passes = (windows.len() * self.volumes.iter().flatten().count()) as u64;

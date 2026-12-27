@@ -136,7 +136,7 @@ impl SunOcclusion {
                 u64::from(so::SUN_OCCLUSION_PAGE * so::SUN_OCCLUSION_PAGE * 4),
                 wgpu::BufferUsages::COPY_SRC,
             ),
-            pages: sun_pages::SunPlanner::spawn(voxel),
+            pages: sun_pages::SunPlanner::spawn("voxel", voxel),
             drawn_frame: 0,
             settled_since: None,
         }
