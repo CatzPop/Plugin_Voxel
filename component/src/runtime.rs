@@ -208,6 +208,8 @@ pub struct TerrainWorld {
     look_settling: std::sync::atomic::AtomicBool,
     /// The world shown as solid ground for other plugins.
     solids: Arc<crate::solids::TerrainSolids>,
+    /// The places somebody waits to go to.
+    areas: crate::area_ready::Areas,
     /// What fell off it.
     fallen: Arc<crate::falling::Fallen>,
     /// Brick walks wait for their bricks instead of answering later (tests).
@@ -290,6 +292,7 @@ impl TerrainWorld {
             look: Mutex::default(),
             look_settling: Default::default(),
             solids: Arc::default(),
+            areas: Default::default(),
             fallen: Arc::default(),
             wait_for_bricks: Default::default(),
         }
@@ -409,6 +412,12 @@ impl TerrainWorld {
             .map(|(_, error)| error.clone())
     }
 
+    /// Whether the terrain's latest description has no world ([`Self::error`]
+    /// says why).
+    pub(crate) fn has_failed(&self) -> bool {
+        lock(&self.state).rejected.is_some()
+    }
+
     /// Whether a world is being built.
     pub fn building(&self) -> bool {
         lock(&self.state).building.is_some()
@@ -444,6 +453,11 @@ impl TerrainWorld {
     /// The world shown as solid ground ([`crate::solids`]).
     pub(crate) fn solids(&self) -> &Arc<crate::solids::TerrainSolids> {
         &self.solids
+    }
+
+    /// The places somebody waits to go to ([`crate::area_ready`]).
+    pub(crate) fn areas(&self) -> &crate::area_ready::Areas {
+        &self.areas
     }
 
     /// What fell off the terrain ([`crate::falling`]).

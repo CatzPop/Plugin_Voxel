@@ -421,7 +421,7 @@ fn brick_bounds(grid: &Grid, key: BrickKey) -> Region {
 static UNKNOWN: LazyLock<Arc<TerrainSolids>> = LazyLock::new(Arc::default);
 
 /// Where the ground of a terrain that has no world yet will be.
-fn coming(world: &World, entity: Entity, terrain: &VoxelTerrainComponent) -> Region {
+pub(crate) fn coming(world: &World, entity: Entity, terrain: &VoxelTerrainComponent) -> Region {
     match crate::world::owner_transform(world, entity) {
         Ok((at, scale)) if terrain.shape == VoxelWorldShape::Sphere => {
             let reach = terrain.planet_radius * scale * crate::gravity::NEAREST;
