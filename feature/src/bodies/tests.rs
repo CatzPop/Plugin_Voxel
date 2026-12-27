@@ -595,3 +595,49 @@ fn a_piece_is_whole_in_the_frame_it_leaves_the_ground() {
     sync(&mut storage, &coming, &[], 1);
     assert_ne!(finest(&storage), Some(0));
 }
+
+#[test]
+fn bodies_ask_for_frames_until_their_shapes_are_up_and_then_stop() {
+    let Some(gpu) = gpu() else { return };
+    let mut bodies = BodyWorld::new(Programs::new(
+        &gpu.device,
+        helio_core::ViewDescription::PRIMARY,
+    ));
+    bodies.programs.want(Program::Draw);
+    world(
+        &gpu,
+        &rocks(),
+        &camera(Vec3::new(0.0, 0.0, 20.0)),
+        1,
+        &mut bodies,
+    );
+    for program in bodies.programs.compiled.values() {
+        program.wait().unwrap();
+    }
+    assert!(!bodies.pending(), "everything is up");
+
+    // A shape too large for one frame's time.
+    let large = [Arc::new(VoxelBody::rock(
+        helio_voxel_world::body::rock::RockRecipe {
+            seed: 5,
+            size: 40.0,
+            voxel: 0.1,
+            roughness: 0.6,
+            craters: 0.2,
+            surface: 18,
+            inside: 16,
+            ore: 21,
+            ore_share: 0.0,
+        },
+    ))];
+    large[0].make_trees();
+    bodies.storage.sync(
+        &gpu.device,
+        &gpu.queue,
+        std::iter::empty(),
+        &large,
+        2,
+        false,
+    );
+    assert!(bodies.pending(), "chunks are still to come");
+}
