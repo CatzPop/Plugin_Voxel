@@ -73,8 +73,15 @@ One `ChunkWorld` holds them all (`ChunkWorld::add_volume`,
   `ground_probe_cross`). Single-volume worlds run and build none of them.
 - **The sun's pages belong to one volume**, the one the eye was nearest when
   their epoch began (`sun_pages::EpochGrid`): a planet that moves or spins
-  carries them, and its spin is to them a turning sun. Every volume is traced
-  into them, so one that moves over it is traced again where it was and is.
+  carries them, and its spin is to them a turning sun. An epoch starts when
+  the sun is `sun_turn_mrad` from the last one's; once the sun has moved
+  steadily one way (`SunMotion`), the new epoch is traced for a sun 0.9 of
+  that ahead, so it lasts 1.9 turns for the same most error (`LEAD`). Trace
+  views are blocks of 8x8 pages centred on the anchor (`view_block`): the eye
+  starts there, and blocks with an edge through it gave each level's pages
+  round the eye four views.
+  Every volume is traced into them, so one that moves over it is traced again
+  where it was and is.
 - **The primary volume** is the one whose ground the eye is nearest
   (`follow_eye`): foliage is tiled on it. Ray streams (GI's probes among
   their consumers) enter whichever volume their rays meet (see
@@ -737,8 +744,8 @@ offers that to its graph (`stream::offer`).
   cells too, as the sun's walks see them).
 - **Occlusion along the sun at the ray's footprint** (`paged_occlusion`).
   A ray along the epoch's sun (within half its width over its length to
-  the pages' near plane, the sun's disc, and how far the sun has turned
-  since the epoch began, `epoch_lag`), at least a finest texel wide, seeing every caster
+  the pages' near plane, the sun's disc, and how far the sun is from the
+  epoch's, `epoch_lag`, while also within the disc of the sun now), at least a finest texel wide, seeing every caster
   and every volume the pages hold (`RAY_VOLUME_PAGES_SHIFT`: their common
   space, or mixed), whose page at its origin is resident on a level up to
   the one whose texel is its width (the finest such), walks its first two

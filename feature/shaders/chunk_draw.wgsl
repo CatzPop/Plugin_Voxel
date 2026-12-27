@@ -3265,9 +3265,9 @@ fn pages_hold(ray: SceneRay) -> bool {
         && (space == SCENE_SPACE_ANY || space == held);
 }
 
-// The sine of how far the sun has turned from the sun of an epoch looking
-// along `forward` (`PAGE_TURN` at most): the pages lag it by that much, and a
-// ray toward a point of its disc is still theirs. Without it the rays toward
+// The sine of how far the sun is from the sun of an epoch looking along
+// `forward` (`PAGE_TURN` at most): the pages lag it or lead it by that much,
+// and a ray toward a point of its disc is still theirs. Without it the rays toward
 // the disc's far side walked whenever the sun had turned at all, a slowly
 // turning sun's share of them their whole length.
 fn epoch_lag(forward: vec3<f32>) -> f32 {
@@ -3278,8 +3278,11 @@ fn epoch_lag(forward: vec3<f32>) -> f32 {
 
 // Whether epoch `e`'s pages answer `ray` read at camera-relative `p` in
 // level `level`: the page there resident, its epoch's sun the ray's within
-// the sun's disc, the sun's turn since (`epoch_lag`) and `drift` (m) over the
-// ray's length to the page's near plane, for a ray that reaches that plane;
+// the sun's disc, how far the sun is from it (`epoch_lag`) and `drift` (m)
+// over the ray's length to the page's near plane, for a ray that reaches that
+// plane; while the two suns differ, only a ray that is also within the disc
+// of the sun now (the turn widens what the pages answer toward that sun's
+// disc, never past its other side);
 // for a reader that can walk instead (`walks`), only while the ground it was
 // traced through is the same.
 fn pages_answer(ray: SceneRay, e: u32, level: u32, p: vec3<f32>, drift: f32, walks: bool) -> bool {
@@ -3295,7 +3298,10 @@ fn pages_answer(ray: SceneRay, e: u32, level: u32, p: vec3<f32>, drift: f32, wal
     let near = bitcast<f32>(sun_occlusion_pages[sun_occlusion_frame.atlas.y + physical]);
     let length_to_near = max(dot(p, forward) - near, 0.0);
     let sine = length(cross(ray.dir, -forward));
-    return length_to_near <= ray.t_max && sine * length_to_near <= drift + (sun_disc_sine() + epoch_lag(forward)) * length_to_near;
+    let lag = epoch_lag(forward);
+    let within = drift + sun_disc_sine() * length_to_near;
+    return length_to_near <= ray.t_max && sine * length_to_near <= within + lag * length_to_near
+        && (lag == 0.0 || length(cross(ray.dir, to_world(params.sun.xyz))) * length_to_near <= within);
 }
 
 // What the sun's pages let through of an occlusion ray past its first
