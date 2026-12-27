@@ -3304,6 +3304,13 @@ fn pages_answer(ray: SceneRay, e: u32, level: u32, p: vec3<f32>, drift: f32, wal
         && (lag == 0.0 || length(cross(ray.dir, to_world(params.sun.xyz))) * length_to_near <= within);
 }
 
+// The width of a ray the sun's pages are read and asked for at: under a
+// moving sun, levels coarser (`lighting.z`: Moving Sun Shadow Coarseness), so
+// that each epoch traces fewer pages.
+fn page_width(width: f32) -> f32 {
+    return width * f32(1u << params.lighting.z);
+}
+
 // What the sun's pages let through of an occlusion ray past its first
 // PAGE_WALK_TEXELS texels, if they answer it: the finest level resident
 // under the read's taps (at or above `sun_occlusion_min_level()`) up to the
@@ -3324,7 +3331,7 @@ fn paged_occlusion(ray: SceneRay, p: vec3<f32>, width: f32, receiver_n: vec3<f32
     // footprint `width` (and atlas-pressure `sun_occlusion_min_level()`),
     // never chunk `cell_m`, so LOD boundaries never jump.
     let min_level = sun_occlusion_min_level();
-    let want = max(sun_occlusion_level(0.5 * width), min_level);
+    let want = max(sun_occlusion_level(0.5 * page_width(width)), min_level);
     // The finest level resident at the read point up to the footprint's: its
     // walked band is the shortest, and its texels resolve the most.
     for (var level = min_level; level <= want; level++) {
@@ -3483,7 +3490,7 @@ fn ask_ray_pages(index: u32, ray: SceneRay, p: vec3<f32>, width: f32) {
         if b.from_t > 0.0 { sun_occlusion_request(sun_band_point(p, ray.dir, toward, b), b.texel); }
         return;
     }
-    let level = max(sun_occlusion_level(0.5 * width), sun_occlusion_min_level());
+    let level = max(sun_occlusion_level(0.5 * page_width(width)), sun_occlusion_min_level());
     let texel = finest * exp2(f32(level));
     sun_occlusion_request(p + ray.dir * ((PAGE_WALK_TEXELS - 1.0) * texel), texel);
 }

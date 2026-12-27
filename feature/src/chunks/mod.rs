@@ -221,6 +221,9 @@ pub struct LightingConfig {
     /// traced again (`sun_pages::TURN` by default, `sun_pages::MAX_TURN` at
     /// most).
     pub sun_turn_urad: u32,
+    /// Levels coarser the sun's occlusion pages are read and asked for while
+    /// the sun moves (0: none).
+    pub sun_moving_coarseness: u32,
 }
 
 /// The number a dropdown of numbers holds (`settings::VOXELS`' choices are
@@ -239,6 +242,7 @@ impl Default for LightingConfig {
             sky_range_cells: 48,
             sky_history_frames: 64,
             sun_turn_urad: (sun_pages::TURN * 1e6) as u32,
+            sun_moving_coarseness: 0,
         }
     }
 }
@@ -253,18 +257,74 @@ impl LightingConfig {
             sky_range_cells: n("sky_range_cells"),
             sky_history_frames: n("sky_history_frames"),
             sun_turn_urad: (settings.number("sun_turn_mrad") * 1e3) as u32,
+            sun_moving_coarseness: n("sun_moving_coarseness"),
         }
     }
 
-    /// `DrawParams::lighting`.
-    fn gpu(self) -> [u32; 4] {
+    /// `DrawParams::lighting`, the sun's pages `coarser` levels down.
+    fn gpu(self, coarser: u32) -> [u32; 4] {
         [
             self.sky_rays.max(1),
             self.sky_range_cells.max(1),
-            0,
+            coarser,
             self.sky_history_frames.max(8),
         ]
     }
+}
+
+/// The sun's turn (rad) from where it was last seen that counts as a move:
+/// with [`SUN_REST_FRAMES`], a sun under about 0.05 mrad a second rests (its
+/// epochs are too far apart to cost anything).
+const SUN_MOVE: f64 = 1e-4;
+/// Frames after the sun's last move before it rests: longer than the gaps of
+/// a sun set in steps (a script or a tool, several times a second).
+const SUN_REST_FRAMES: u64 = 120;
+/// Frames past that before a view counts as settled: the finer pages a
+/// resting sun's rays ask for have to come back and be planned.
+const SUN_REST_ASK_FRAMES: u64 = 30;
+
+/// Whether the sun moves, as the pages see it (in the primary volume's
+/// frame: a planet's spin is to them a turning sun).
+#[derive(Clone, Copy, Debug, Default)]
+struct SunRest {
+    seen: Option<DVec3>,
+    moved: Option<u64>,
+}
+
+impl SunRest {
+    fn see(&mut self, sun: DVec3, frame: u64) {
+        match self.seen {
+            None => self.seen = Some(sun),
+            Some(seen) if (sun - seen).length() > SUN_MOVE => {
+                *self = Self {
+                    seen: Some(sun),
+                    moved: Some(frame),
+                };
+            }
+            Some(_) => {}
+        }
+    }
+
+    /// Whether it moved in the `frames` before `frame`.
+    fn moved_within(&self, frames: u64, frame: u64) -> bool {
+        self.moved.is_some_and(|m| frame < m + frames)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_sun_in_steps_moves_until_it_has_stood() {
+    let sun = |a: f64| DVec3::new(a.sin(), a.cos(), 0.0);
+    let mut rest = SunRest::default();
+    rest.see(sun(0.5), 0);
+    assert!(!rest.moved_within(SUN_REST_FRAMES, 1));
+    // Noise is no move; slow moves add up to one.
+    rest.see(sun(0.5 + 0.6 * SUN_MOVE), 1);
+    assert!(!rest.moved_within(SUN_REST_FRAMES, 2));
+    rest.see(sun(0.5 + 1.2 * SUN_MOVE), 2);
+    assert!(rest.moved_within(SUN_REST_FRAMES, 2));
+    assert!(rest.moved_within(SUN_REST_FRAMES, 1 + SUN_REST_FRAMES));
+    assert!(!rest.moved_within(SUN_REST_FRAMES, 2 + SUN_REST_FRAMES));
 }
 
 /// GPU slots of data kept across frames by key: footprints' columns (and
@@ -1669,6 +1729,10 @@ pub struct ChunkWorld {
     sky_reach: Option<f32>,
     /// How surfaces are lit (`set_lighting`).
     lighting: LightingConfig,
+    /// Whether the sun moves (`draw_sun_occlusion`).
+    sun_rest: SunRest,
+    /// The frame drawn last (`draw_sun_occlusion`).
+    sun_frame: u64,
     /// The sun's angular radius (radians), and the host's atmosphere frame
     /// (helio-pass-sky's `atmosphere_frame`) whose sun disk wins when given.
     sun_angular_radius: f32,
@@ -2574,6 +2638,8 @@ impl ChunkWorld {
             ground_later: Vec::new(),
             sky_reach: None,
             lighting: LightingConfig::default(),
+            sun_rest: SunRest::default(),
+            sun_frame: 0,
             scene,
             sun_angular_radius: EARTH_SUN_ANGULAR_RADIUS,
             atmosphere_frame: None,
@@ -5114,6 +5180,10 @@ impl ChunkWorld {
     pub fn settled(&self) -> bool {
         self.drawable
             && self.residency_settled()
+            && (self.lighting.sun_moving_coarseness == 0
+                || !self
+                    .sun_rest
+                    .moved_within(SUN_REST_FRAMES + SUN_REST_ASK_FRAMES, self.sun_frame))
             && self.sun_occlusion.as_ref().is_none_or(|o| {
                 let pages = o.pages.lock();
                 let s = pages.stats();
@@ -5558,7 +5628,13 @@ impl ChunkWorld {
                 Some((vol, _)) if pass > 0 && v.ortho.is_none() => screen_rect(v, vol),
                 _ => [0, 0, v.size[0], v.size[1]],
             },
-            lighting: self.lighting.gpu(),
+            lighting: self.lighting.gpu(
+                if self.sun_rest.moved_within(SUN_REST_FRAMES, self.sun_frame) {
+                    self.lighting.sun_moving_coarseness
+                } else {
+                    0
+                },
+            ),
             cull: match vol {
                 Some((vol, _)) => {
                     let (offset, count) = self
@@ -6072,6 +6148,11 @@ impl ChunkWorld {
         if !toward.is_finite() {
             return;
         }
+        let local = self.volumes[usize::from(primary)]
+            .as_ref()
+            .map_or(toward, |v| v.transform.dir_to_local(toward));
+        self.sun_rest.see(local, frame);
+        self.sun_frame = frame;
         if self.timing_now.is_none() {
             self.claim_timing(frame);
         }

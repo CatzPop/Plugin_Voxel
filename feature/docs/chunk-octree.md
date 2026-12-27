@@ -80,6 +80,10 @@ One `ChunkWorld` holds them all (`ChunkWorld::add_volume`,
   views are blocks of 8x8 pages centred on the anchor (`view_block`): the eye
   starts there, and blocks with an edge through it gave each level's pages
   round the eye four views.
+  With `sun_moving_coarseness` above 0 (the default is 0), the pixels' rays
+  read and ask for the pages that many levels coarser while the sun moves
+  (`page_width`), and finer again once it has stood for 120 frames; a view is
+  not settled before then.
   Every volume is traced into them, so one that moves over it is traced again
   where it was and is.
 - **The primary volume** is the one whose ground the eye is nearest
