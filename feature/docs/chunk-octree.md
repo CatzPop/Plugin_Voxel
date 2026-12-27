@@ -525,7 +525,11 @@ not evicted before it is gone.
    occlusion pages where they are resident, else by a walk; a local light's
    by a walk. The pages (planned by the lights' `helio_light_api::sun_pages`) are traced before the draw
    (`draw_sun_occlusion`), at most 48 a frame, and asked for by the frame's
-   own pixels.
+   own pixels. The pages are shared with whatever else fills them in the
+   graph: the terrain runs the frame's steps (readback, plan, upload) once,
+   traces only the pages of its own layer, from the near plane it is given,
+   and takes its shadows with it when its world goes
+   (`helio_light_api::SunPageManager`).
 4. **Shading normals** (`shade_normals`): the normal each hit is lit with
    (`hit_face`; zero where a mesh stands in front of it) and its sky sample.
 5. **Sky visibility** (`sky_sample`): four cosine-weighted rays (setting

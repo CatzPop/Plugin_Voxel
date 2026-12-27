@@ -4974,7 +4974,7 @@ impl ChunkWorld {
     pub fn submitted(&mut self) {
         // The sun's occlusion requests just copied: mapped.
         if let Some(o) = &mut self.sun_occlusion {
-            o.pages.lock().submitted();
+            o.pages.submitted();
         }
         self.gpu_cache.end_frame();
         self.uploads.end_frame();
@@ -6120,15 +6120,6 @@ impl ChunkWorld {
             changes,
             refined,
         };
-        // The pages asked for, back.
-        o.pages.lock().read_requests(&mut job.asked);
-        let mut laps = [
-            self.occluder_ms,
-            clock.elapsed().as_secs_f64() * 1e3,
-            0.0,
-            0.0,
-            0.0,
-        ];
         o.drawn_frame = frame;
         o.settled_since = settled.then(|| o.settled_since.unwrap_or(frame));
         // This frame's inputs go to the planner's thread for the next frame
@@ -6136,14 +6127,25 @@ impl ChunkWorld {
         // made from earlier frames' is traced if it is done (made while the
         // last frame recorded: the frame never waits for it).
         job.frame = frame + 1;
-        let mut pages = o.pages.lock();
-        let fill = pages.plan(job);
+        // Run once a frame for everyone who fills the pages: the terrain runs
+        // it (see `helio_light_api::SunPageManager`), and is given its draws.
+        let filler = o.pages.clone();
+        let mut laps = [self.occluder_ms, 0.0, 0.0, 0.0, 0.0];
+        let handover = clock.elapsed().as_secs_f64() * 1e3;
         let volumes = &self.volumes;
-        pages.place(|v| Some(page_pose(&volumes[usize::from(v)].as_ref()?.transform)));
-        drop(pages);
+        let planned = filler.begin_frame(
+            frame,
+            encoder,
+            job,
+            |v| Some(page_pose(&volumes[usize::from(v)].as_ref()?.transform)),
+            |e, lo, hi| self.occlusion_reach(e, lo, hi),
+        );
+        let planned = planned.unwrap_or_default();
+        laps[1] = handover + planned.readback_ms;
         laps[2] = clock.elapsed().as_secs_f64() * 1e3;
         // Room in the ring for every view's every volume.
-        let passes = (fill.windows.len() * self.volumes.iter().flatten().count()) as u64;
+        let passes = (planned.draws.len() * self.volumes.iter().flatten().count()) as u64;
+        let o = self.sun_occlusion.as_mut().unwrap();
         if passes > o.ring_passes {
             o.ring_passes = passes.next_power_of_two();
             o.params_ring = params_ring(&self.device, o.ring_passes);
@@ -6151,21 +6153,14 @@ impl ChunkWorld {
         self.sync_drawn_slots(encoder);
         let drawn_in = self.volumes_drawn();
         let mut at = 0;
-        for window in &fill.windows {
-            let near = self.trace_occlusion_view(encoder, frame, eye, window, &drawn_in, &mut at);
-            self.sun_occlusion
-                .as_mut()
-                .unwrap()
-                .pages
-                .lock()
-                .traced(window, near);
+        if let Some(epoch) = &planned.epoch {
+            for draw in &planned.draws {
+                self.trace_occlusion_view(encoder, frame, eye, epoch, draw, &drawn_in, &mut at);
+            }
         }
         laps[3] = clock.elapsed().as_secs_f64() * 1e3;
         // The pages' tables, near planes, frame and request buffer.
-        let o = self.sun_occlusion.as_mut().unwrap();
-        o.pages
-            .lock()
-            .upload(encoder, &self.uploads, &fill, eye, frame);
+        filler.end_frame(encoder, &self.uploads, eye, frame);
         self.uploads.flush();
         // The render thread's CPU time, by part (the update's occluder
         // boxes; readback; handing over and taking plans; recording;
@@ -6173,7 +6168,7 @@ impl ChunkWorld {
         // the planner's on its thread; with HELIO_SUN_PAGES_LOG, the frames
         // that traced pages.
         laps[4] = clock.elapsed().as_secs_f64() * 1e3;
-        let mut pages = o.pages.lock();
+        let mut pages = filler.lock();
         let stats = pages.stats_mut();
         stats.cpu_ms = laps[4] + laps[0];
         stats.cpu_parts = [
@@ -6183,11 +6178,11 @@ impl ChunkWorld {
             laps[3] - laps[2],
             laps[4] - laps[3],
         ];
-        if let Some(parts) = fill.planner_parts {
+        if let Some(parts) = planned.planner_parts {
             stats.planner_ms = parts.iter().sum();
         }
         let stats = pages.stats();
-        let parts = fill.planner_parts;
+        let parts = planned.planner_parts;
         if std::env::var_os("HELIO_SUN_PAGES_LOG").is_some() && parts.is_some() && stats.traced > 0
         {
             let line = format!(
@@ -6273,26 +6268,50 @@ impl ChunkWorld {
         (near > far).then_some((near, far))
     }
 
-    /// Traces `window`'s pages as an orthographic view along the current
-    /// epoch's sun, through each volume it sees a pass (their parameters
-    /// from the ring's pass `at` on), and copies them into their physical
-    /// pages; their near plane ([`sun_pages::EpochGrid::depth`]).
+    /// How far the terrain reaches along `e`'s sun over `lo`..`hi`, in the
+    /// epoch's depth: from the near plane [`Self::occlusion_depths`] gives,
+    /// over the view's centre.
+    fn occlusion_reach(
+        &self,
+        e: &sun_pages::EpochGrid,
+        lo: [f64; 2],
+        hi: [f64; 2],
+    ) -> Option<helio_light_api::DepthRange> {
+        let (near, far) = self.occlusion_depths(e, lo, hi)?;
+        let centre = e.point([(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5]);
+        let top = e.depth(centre + e.sun * (near - centre.dot(e.sun)));
+        Some(helio_light_api::DepthRange {
+            near: top,
+            far: top - (near - far),
+        })
+    }
+
+    /// Traces the terrain's pages of `draw` as an orthographic view along
+    /// epoch `e`'s sun from the draw's near plane, through each volume it
+    /// sees a pass (their parameters from the ring's pass `at` on), and
+    /// copies them into their physical pages of the terrain's atlas. The
+    /// other pages of the view are another filler's: left as they are.
+    #[allow(clippy::too_many_arguments)]
     fn trace_occlusion_view(
         &self,
         encoder: &mut helio_core::CommandRecorder<'_>,
         frame: u64,
         eye: DVec3,
-        window: &sun_pages::Window,
+        e: &sun_pages::EpochGrid,
+        draw: &helio_light_api::SunDraw,
         drawn_in: &FxHashSet<u16>,
         at: &mut u64,
-    ) -> f64 {
+    ) {
         use helio_light_api::{SUN_OCCLUSION_ATLAS_PAGES, SUN_OCCLUSION_PAGE};
+        let window = &draw.window;
+        let terrain: Vec<_> = window
+            .pages_for(helio_light_api::SunLayer::Terrain)
+            .collect();
+        if terrain.is_empty() {
+            return;
+        }
         let o = self.sun_occlusion.as_ref().unwrap();
-        let (e, texel) = {
-            let pages = o.pages.lock();
-            let e = *pages.current().unwrap();
-            (e, pages.texel(usize::from(window.level)))
-        };
+        let texel = o.pages.lock().texel(usize::from(window.level));
         let [_, down, forward] = e.axes;
         let page_m = f64::from(SUN_OCCLUSION_PAGE) * texel;
         let side = f64::from(OCCLUSION_VIEW) * texel;
@@ -6320,9 +6339,9 @@ impl ChunkWorld {
             height: SUN_OCCLUSION_PAGE,
             depth_or_array_layers: 1,
         };
-        let Some((near, far)) = self.occlusion_depths(&e, lo, hi) else {
+        let Some((near, far)) = self.occlusion_depths(e, lo, hi) else {
             // Nothing under it: pages of no occluder.
-            for &(_, physical) in &window.pages {
+            for &(_, physical) in &terrain {
                 encoder.copy_buffer_to_texture(
                     wgpu::TexelCopyBufferInfo {
                         buffer: &o.empty,
@@ -6336,11 +6355,18 @@ impl ChunkWorld {
                     page_extent,
                 );
             }
-            return 0.0;
+            return;
         };
-        // The view's near plane over its centre, its rays along the sun.
+        // The view's near plane over its centre, its rays along the sun: the
+        // draw's, which lies above the terrain's own where another filler
+        // reaches higher.
         let centre = e.point([(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5]);
         let origin = centre + e.sun * (near - centre.dot(e.sun));
+        let own = e.depth(origin);
+        let origin = origin + e.sun * (draw.near - own);
+        // From there down to the draw's far plane (both exactly the
+        // terrain's where it alone fills).
+        let span = (near - far) + (draw.near - own) + ((own - (near - far)) - draw.far);
         let rel = (origin - eye).as_vec3();
         let look = glam::camera::rh::view::look_to_mat4(rel, forward.as_vec3(), (-down).as_vec3());
         let half = (side * 0.5) as f32;
@@ -6350,7 +6376,7 @@ impl ChunkWorld {
             half,
             -half,
             half,
-            (near - far) as f32,
+            span as f32,
             0.0,
         );
         let view_proj = proj * look;
@@ -6371,8 +6397,7 @@ impl ChunkWorld {
             space: None,
             sky_reach: NO_SKY_RAYS,
         };
-        let rects: Vec<[u32; 4]> = window
-            .pages
+        let rects: Vec<[u32; 4]> = terrain
             .iter()
             .map(|(key, _)| {
                 let [x, y] = page_texel(key);
@@ -6422,7 +6447,7 @@ impl ChunkWorld {
                 Some(&rects),
             );
         }
-        for (key, physical) in &window.pages {
+        for (key, physical) in &terrain {
             let [x, y] = page_texel(key);
             encoder.copy_texture_to_texture(
                 wgpu::TexelCopyTextureInfo {
@@ -6435,7 +6460,6 @@ impl ChunkWorld {
                 page_extent,
             );
         }
-        e.depth(origin)
     }
 
     /// The sun's occlusion as published (`draw_sun_occlusion`): the atlas,
