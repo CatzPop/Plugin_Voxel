@@ -140,7 +140,8 @@ impl State {
     fn has_failed(&self) -> bool {
         match self.late_since {
             Some(since) => since.elapsed() >= crate::area_ready::LONGEST,
-            None => self.rejected.is_some(),
+            // The one asked for after a failure may succeed.
+            None => self.building.is_none() && self.rejected.is_some(),
         }
     }
 }
@@ -1168,6 +1169,8 @@ mod tests {
         assert!(world.is_replacing());
         land(&world);
         assert!(!world.is_replacing(), "it does not come");
+        world.want(target(4));
+        assert!(world.is_replacing(), "the next one may");
     }
 
     /// A builder that is gone with a build in hand is reported: the terrain

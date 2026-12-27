@@ -36,9 +36,11 @@ const REACH: f64 = 4.0;
 const SLACK: f64 = 1.0;
 
 /// How long the ground of a place, or the file of a terrain's edits, may take.
-/// The place counts as ready after it, so that nobody waits for ever. Only the
-/// log says so: `AreaReadyRegistration` has no answer for "it will not come".
-/// Physics holds a body that goes there for as long again, then lets it fall.
+/// The place counts as ready after it, so that nobody waits for ever. Of ground
+/// that is not made only the log tells: `AreaReadyRegistration` has no answer for
+/// "it will not come". Physics holds a body that goes there for as long again,
+/// then lets it fall. A terrain whose edits' file does not come is left out by
+/// physics after this time: a body there falls at once.
 pub(crate) const LONGEST: Duration = Duration::from_secs(30);
 
 /// How long a place is remembered after it was last asked for. A guess: whoever

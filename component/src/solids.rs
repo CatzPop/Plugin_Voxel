@@ -427,16 +427,19 @@ pub(crate) fn coming(world: &World, entity: Entity, terrain: &VoxelTerrainCompon
             let reach = terrain.planet_radius * scale * crate::gravity::NEAREST;
             Region::around(at.position, DVec3::splat(reach))
         }
+        Ok((at, scale))
+            if terrain.shape == VoxelWorldShape::Plane && at.rotation.is_near_identity() =>
+        {
+            let half = terrain.plane_size * scale / 2.0;
+            Region::around(at.position, DVec3::new(half, f64::INFINITY, half))
+        }
         _ => Region::EVERYWHERE,
     }
 }
 
 /// The scene's enabled terrains (`SolidsRegistration::sources`). One whose
 /// first world is still being built is there, and does not know yet, also while
-/// its edits' file is late ([`TerrainWorld::has_failed`]); one whose world cannot
-/// be built is not.
-///
-/// [`TerrainWorld::has_failed`]: crate::runtime::TerrainWorld::has_failed
+/// its edits' file is late, for 30 s; one whose world cannot be built is not.
 pub fn sources(world: &World, out: &mut Vec<PlacedSource>) {
     for (entity, terrain) in world.query::<&VoxelTerrainComponent>() {
         if !terrain.enabled || !pulsar_scene_model::attachments::is_enabled(world, entity) {
