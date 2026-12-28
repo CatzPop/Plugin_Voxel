@@ -377,3 +377,40 @@ fn sculpted_stairs_face_away_from_the_eye() {
     let shape = planet.shapes().of(planet.material(exact.previous));
     assert_eq!(shape.flipped().0 & 0x0f, 0x0f, "{shape:?}");
 }
+
+/// The ground of a planet that spins is where a house on it is.
+#[test]
+fn the_ground_of_a_spinning_planet_stays_under_a_house() {
+    use pulsar_scene_model::frames::{self, FramePose};
+    use pulsar_scene_model::hierarchy_transform::world_matrix_of;
+    use pulsar_scene_model::world_ext::SceneWorldExt;
+    use pulsar_scene_model::{SpawnObject, TransformValue};
+    const SPIN: DVec3 = DVec3::new(0.0, 7.292e-5, 0.0);
+    let mut world = World::new();
+    let planet = world.spawn_object(SpawnObject::new("Planet")).unwrap();
+    let ground = pulsar_world_registry::attach_value(&mut world, planet, planet_terrain()).unwrap();
+    let surface = DVec3::new(3.0e6, 5.0e6, 2.5e6);
+    let house = SpawnObject::new("House")
+        .with_parent(Some(planet))
+        .with_transform(TransformValue {
+            position: surface.to_array(),
+            ..TransformValue::default()
+        });
+    let house = world.spawn_object(house).unwrap();
+    frames::make_frame(&mut world, planet).unwrap();
+    let pose = FramePose {
+        rotation: glam::DQuat::from_scaled_axis(DVec3::new(0.4, 2.6, 0.3)),
+        velocity: DVec3::new(17_000.0, 0.0, 24_450.0),
+        spin: SPIN,
+        ..FramePose::default()
+    };
+    frames::set_pose(&mut world, planet, pose).unwrap();
+    for _ in 0..100 {
+        frames::pass_time(&mut world, Duration::from_millis(20));
+        let (at, scale) = voxel_component::world::owner_transform(&world, ground).unwrap();
+        let below = at.position + at.rotation * surface;
+        let house = world_matrix_of(&world, house).unwrap().w_axis.truncate();
+        assert!(house.distance(below) < 1e-3, "{} m", house.distance(below));
+        assert_eq!(scale, 1.0);
+    }
+}
