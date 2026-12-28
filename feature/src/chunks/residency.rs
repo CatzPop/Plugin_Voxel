@@ -1401,7 +1401,7 @@ enum Change {
         range: (i32, i32),
         config: PlanConfig,
         edits: Arc<EditView>,
-        regions: FootprintRegions,
+        regions: Box<FootprintRegions>,
     },
     Remove(u16),
     /// The settings or the view's pixel angle changed.
@@ -1469,7 +1469,7 @@ impl Worker {
                                     volume,
                                     Planning {
                                         grid,
-                                        regions: Some(KeyCache::new(regions)),
+                                        regions: Some(KeyCache::new(*regions)),
                                         planner: Planner::new(volume, &grid, range, config, edits),
                                     },
                                 );
@@ -1582,7 +1582,7 @@ impl Worker {
             range,
             config,
             edits,
-            regions,
+            regions: Box::new(regions),
         });
     }
 

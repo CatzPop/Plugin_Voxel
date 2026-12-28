@@ -4681,7 +4681,10 @@ fn ground_probes_meet_the_drawn_surface() {
 /// or fallen between two boxes' tops to the Moon's far side, once crossed
 /// the ground untraced and ended on Solid nodes; rays nearly parallel to
 /// any side two chunks share went on under the ground between their
-/// frames. Once residency settles, no primary ray ends on a Solid
+/// frames. A ray come in by the top of a chunk's layers a rounding before a
+/// side of the empty space there once landed back over them, out of the
+/// chunk (one pixel, at the 123rd place of the jitter). Once residency
+/// settles, no primary ray ends on a Solid
 /// node, and every drawn hit is a solid cell entered from air as
 /// the cut draws it (at the level of the chunk the ray came from), but
 /// along an edge with air, where frames meet to a 64th of a cell.
@@ -4744,7 +4747,10 @@ fn moon_pole_rays_end_on_chunks() {
         );
     }
     let mut ends = 0;
-    for _ in 0..30 {
+    for frame in 0..31 {
+        if frame == 30 {
+            world.jitter = Some(123);
+        }
         world.frame_with(&gpu, &planet, &view, &config);
         let counts = world.chunks.take_counts();
         ends += counts.rock_ends;
@@ -4851,8 +4857,8 @@ fn moon_pole_rays_end_on_chunks() {
         );
     }
     eprintln!(
-        "settled in {} frames; {ends} rays ended on rock over 30 frames; {} of {} hits wrong",
-        world.frame - started - 30,
+        "settled in {} frames; {ends} rays ended on rock over 31 frames; {} of {} hits wrong",
+        world.frame - started - 31,
         wrong.len(),
         (w / 2) * (h / 2)
     );
