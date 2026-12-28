@@ -16,6 +16,7 @@ pub mod classify;
 mod cut;
 mod drawn;
 mod kernels;
+mod shown;
 mod targets;
 mod tops;
 mod volumes;
@@ -1421,6 +1422,9 @@ pub struct UpdateStats {
     pub resident_chunks: usize,
     /// Drawn Mixed nodes in view coarser than wanted, as a share of them.
     pub coarse_share: f64,
+    /// Footprints the last count of what the view shows found, when one came
+    /// back this frame, and the share of the view they cover (`shown.rs`).
+    pub shown: Option<(usize, f32)>,
     /// Frames since the eye the plan in use was made for, and the worker's
     /// milliseconds on it; whether it arrived this frame.
     pub plan_age: u64,
@@ -1919,6 +1923,10 @@ pub struct ChunkWorld {
     /// The bind groups, views and placeholder buffers the world's passes
     /// bind, kept across its frames (`submitted` ends one).
     gpu_cache: helio_core::gpu_cache::GpuCache,
+    /// What the view shows of each footprint: the counts on their way, and
+    /// the last one the planner has not been given yet.
+    shown: shown::ShownCounts,
+    shown_unsent: Option<shown::Shares>,
     /// This frame's drawn nodes.
     drawn_set: drawn::DrawnSet,
     /// Nodes whose chunks changed since the drawn set last saw them.
@@ -2345,16 +2353,18 @@ impl StageScopes for helio_core::PassContext<'_> {
 
 /// A world's own pipelines: the chunk table's scatter (`chunk_table.wgsl`),
 /// the records' (`chunk_records.wgsl`) and the leaf pool's growth
-/// (`chunk_pool.wgsl`), compiled off the frame like the volumes' (layouts:
-/// table, records, pool).
+/// (`chunk_pool.wgsl`), and the count of what the view shows
+/// (`chunk_shown.wgsl`), compiled off the frame like the volumes' (layouts:
+/// table, records, pool, shown).
 struct BasePipelines {
     table: wgpu::ComputePipeline,
     records: wgpu::ComputePipeline,
     pool: wgpu::ComputePipeline,
+    shown: wgpu::ComputePipeline,
 }
 
 impl BasePipelines {
-    fn new(device: &wgpu::Device, layouts: &[wgpu::BindGroupLayout; 3]) -> Self {
+    fn new(device: &wgpu::Device, layouts: &[wgpu::BindGroupLayout; 4]) -> Self {
         let compute = |label: &str, source: &str, layout: &wgpu::BindGroupLayout, entry: &str| {
             let module = helio_core::shader::module(device, label, source);
             helio_core::shader::create_compute_pipeline(
@@ -2394,6 +2404,7 @@ impl BasePipelines {
                 &layouts[2],
                 "pool_grow",
             ),
+            shown: compute("chunks shown", shown::SOURCE, &layouts[3], "chunks_shown"),
         }
     }
 }
@@ -2589,11 +2600,13 @@ impl ChunkWorld {
             label: Some("chunk pool"),
             entries: &[storage(0, false, c), storage(1, true, c)],
         });
+        let shown = shown::ShownCounts::new(device);
         let base = {
             let layouts = [
                 table_layout.clone(),
                 records_layout.clone(),
                 pool_layout.clone(),
+                shown.layout().clone(),
             ];
             helio_core::compile::Compiling::shared(
                 device,
@@ -2831,6 +2844,8 @@ impl ChunkWorld {
             readbacks: std::collections::VecDeque::new(),
             readback_pool: helio_core::gpu_cache::ReadbackPool::new("chunk results"),
             gpu_cache: helio_core::gpu_cache::GpuCache::new(),
+            shown,
+            shown_unsent: None,
             drawn_set,
             changed_nodes: Default::default(),
             slots_version: None,
@@ -4058,6 +4073,18 @@ impl ChunkWorld {
         let mut unseen = self.volumes.iter().flatten().any(|v| !v.events.is_empty())
             || self.planned != Some(self.worker.events_sent())
             || !self.steady;
+        let slot_keys = &self.slot_keys;
+        let counted = self.shown.take(|slot| {
+            let key = *slot_keys.get(slot)?;
+            (key[0] >= 0).then(|| NodeKey::from_table_key(key).footprint())
+        });
+        stats.shown = counted
+            .as_ref()
+            .map(|c| (c.len(), c.iter().map(|(_, share)| share).sum()));
+        self.shown_unsent = counted.or(self.shown_unsent.take());
+        let shown = (!self.worker.busy())
+            .then(|| self.shown_unsent.take())
+            .flatten();
         let mut jobs = Vec::new();
         for vol in self.volumes.iter_mut().flatten() {
             let local_eye = vol.local_eye(eye);
@@ -4091,6 +4118,10 @@ impl ChunkWorld {
                     view: local_view,
                     events: std::mem::take(&mut vol.events),
                     edits: vol.edits_unsent.take(),
+                    shown: shown.as_ref().map(|shares| {
+                        let ours = shares.iter().filter(|(fp, _)| fp.volume == vol.index);
+                        ours.copied().collect()
+                    }),
                 });
             }
         }
@@ -5044,6 +5075,7 @@ impl ChunkWorld {
         }
         self.gpu_cache.end_frame();
         self.uploads.end_frame();
+        self.shown.submitted();
         // Picks: answer those mapped, map those just copied.
         for n in 0..self.pick_slots.len() {
             match &self.pick_slots[n].state {
@@ -7457,6 +7489,26 @@ impl ChunkWorld {
                 None,
             );
             groups.push((index, group, params.rect));
+        }
+        // What these hits show orders the ground still wanted.
+        let wanting = |v: &volumes::Volume| v.plan.waiting > 0;
+        if eye_index == 0 && self.volumes.iter().flatten().any(wanting) {
+            self.shown.record(
+                &self.device,
+                &self.gpu_cache,
+                &self.uploads,
+                encoder,
+                &self
+                    .base
+                    .ready()
+                    .expect("the world records with its pipelines ready")
+                    .shown,
+                &self
+                    .gpu_cache
+                    .view(&self.targets.as_ref().unwrap().visibility),
+                size,
+                frame,
+            );
         }
         stages.end(encoder, "VoxelChunks: trace");
         drop(trace_scope);

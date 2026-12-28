@@ -8482,6 +8482,49 @@ fn coarse_ground_after_a_fast_flight() {
     eprintln!("COARSE as fine as wanted {fine_since:.2?} s after the landing");
 }
 
+/// While ground is wanted, what the view shows is counted and comes back
+/// (`chunks::shown`): the footprints of the frame's hits, over the share of the
+/// view the hits cover. At rest nothing is counted.
+#[test]
+fn what_the_view_shows_is_counted_while_ground_is_wanted() {
+    let Some(gpu) = gpu() else { return };
+    let planet = Planet::new(PlanetRecipe::default()).unwrap();
+    let view = ground_view(&planet, land(&planet, 4, 0.37, 0.61), [640, 360]);
+    let mut world = World::new(gpu, &planet);
+    world.settle(gpu, &planet, &view);
+    // What the last frames with ground wanted counted comes back.
+    for _ in 0..8 {
+        world.frame(gpu, &planet, &view, None);
+    }
+    for _ in 0..8 {
+        let stats = world.frame(gpu, &planet, &view, None);
+        assert_eq!(stats.shown, None, "counted at rest");
+    }
+
+    let turned = View::new(view.eye, -view.forward, view.size);
+    let mut counts = Vec::new();
+    while counts.is_empty() || !world.chunks.settled() {
+        let stats = world.frame(gpu, &planet, &turned, None);
+        counts.extend(stats.shown);
+        assert!(world.frame < 4000, "nothing was counted: {stats:?}");
+    }
+    let hits = world.chunks.read_hits();
+    let hit = hits.iter().flatten().count() as f32 / hits.len() as f32;
+    let chunks: std::collections::HashSet<_> = hits
+        .iter()
+        .flatten()
+        .map(|h| (h.level, [h.cell.i, h.cell.j].map(|c| c.div_euclid(64))))
+        .collect();
+    let (footprints, share) = *counts.last().unwrap();
+    eprintln!(
+        "{} counts; the last: {footprints} footprints over {share:.3} of the view; {} over {hit:.3} hit",
+        counts.len(),
+        chunks.len()
+    );
+    assert!((share - hit).abs() < 0.03, "{share} of the view, {hit} hit");
+    assert!(footprints > 10 && footprints <= chunks.len() * 3 / 2);
+}
+
 /// A planner whose thread ends (a panic in it) is started again: the world
 /// hands it every volume as new and the view streams back in to the same
 /// hits. It used to keep the cut it had and never stream again.

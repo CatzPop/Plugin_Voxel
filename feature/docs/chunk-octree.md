@@ -253,9 +253,26 @@ footprint at a time (1.6 ms for the 11,700 nodes of a settled ground view,
   missing. What an edit makes a surface shows the rock or air it was until
   its chunk comes, and rock an edit uncovers stays until the surface under
   it has come. As its children come together, they are asked for together:
-  all count as in view while their parent is, first those of the ground
-  most too coarse. (Each by its own place, ground beside the eye with a
-  quarter behind it stayed a level 2 block until all else was fine.)
+  all count as in view while their parent is. (Each by its own place, ground
+  beside the eye with a quarter behind it stayed a level 2 block until all
+  else was fine.)
+- **What shows most comes first** (`Want`). Requests go by the share of the
+  view their footprint covers times how much too coarse it is; then what is
+  out of view, by its error. The share is counted on the GPU from the hits of
+  a frame that still wants ground (`shown.rs`, `chunk_shown.wgsl`: one pixel
+  of every 16x16, 8100 at 1080p) and read back without waiting, so it is some
+  frames old: ground refined since takes its part of the coarser one's, and
+  ground the eye nears counts as large as it will look in
+  `prefetch_seconds`. Hidden ground counts as if a little of it showed
+  (`UNCOVERED`), by how far the eye moves for its distance: none for an eye
+  that stays, where it comes last in view. The count only orders the
+  requests, never what is refined: hidden ground still gets as fine as the
+  rest (see *One rule*). Before, the coarsest in the view cone went first,
+  whatever hid it: with ridges about, most of what was generated after a turn
+  or a jump did not show. In `coarse_view_of_every_flight` (a planner
+  over analytic ground, at 100 chunks a plan) the levels missing over the
+  view, summed over time, fall from 0.97 to 0.36 after a jump, from 1.19 to
+  0.59 in a fall from 130 km and from 0.10 to 0.02 in a half turn.
 - **Release.** Chunks out of the cut for `RELEASE_FRAMES` (300) go,
   `MAX_RELEASE` a plan, longest out first; past the budget, any out of it
   for `IDLE_FRAMES` (32).
