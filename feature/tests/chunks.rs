@@ -8347,9 +8347,11 @@ fn load_in_from_a_new_world() {
 /// ground up to 130 km in two seconds, over by 300 km in two, down to the
 /// ground in three, by the clock (what a frame costs is part of it). Prints,
 /// for each quarter second, the longest frame and its parts, how old the plan
-/// was and the share of the nodes in view that were coarser than wanted; and
-/// when the last of them went after the landing. A measurement: `--ignored
-/// --nocapture coarse_ground`.
+/// was and the share of the nodes in view that were coarser than wanted; when
+/// the last of them went after the landing; and, over the flight, how many
+/// levels too coarse what the view shows was (its hits read back ten times a
+/// second, off the clock). A measurement: `--ignored --nocapture
+/// coarse_ground`.
 #[test]
 #[ignore]
 fn coarse_ground_after_a_fast_flight() {
@@ -8415,7 +8417,11 @@ fn coarse_ground_after_a_fast_flight() {
         assert!(started.elapsed().as_secs() < 300, "the view did not settle");
     }
     world.chunks.take_timings();
-    let (began, mut slot) = (std::time::Instant::now(), 0);
+    let (mut began, mut slot) = (std::time::Instant::now(), 0);
+    let pixel = 2.0 * f64::from((FOV_Y * 0.5).tan()) / f64::from(size[1]);
+    // Levels too coarse, summed over the seconds, the last time some of the
+    // view was half a level so, and when that was last read.
+    let (mut levels, mut last_coarse, mut read) = (0.0, 0.0f64, 0.0);
     let (mut frames, mut longest, mut parts, mut coarse, mut age) =
         (0u32, 0.0f64, [0.0; 6], 0.0f64, 0);
     let (mut spent, mut grew) = ([0.0; 4], 0.0);
@@ -8432,6 +8438,25 @@ fn coarse_ground_after_a_fast_flight() {
         let stats = world.frame_with(gpu, &planet, &at(t), &config);
         (last, seen_coarse) = (t, stats.coarse_share);
         let took = (began.elapsed().as_secs_f64() - t) * 1e3;
+        if t - read >= 0.1 {
+            let off = std::time::Instant::now();
+            let hits = world.chunks.read_hits();
+            let over: Vec<f64> = hits
+                .iter()
+                .flatten()
+                .filter(|h| h.level > 0)
+                .map(|h| planet.grid().level_size(h.level) / (h.distance * pixel))
+                .filter(|px| *px > 1.0)
+                .collect();
+            let over_levels: f64 = over.iter().map(|px| px.log2()).sum();
+            levels += over_levels / hits.len() as f64 * (t - read);
+            // (A thousandth of the view: the odd grazing cell is no block.)
+            if over.iter().filter(|px| **px > 1.5).count() * 1000 > hits.len() {
+                last_coarse = t;
+            }
+            read = t;
+            began += off.elapsed();
+        }
         if took > longest {
             (longest, parts) = (took, stats.cpu_ms);
             (spent, grew) = (world.spent, stats.grow_ms);
@@ -8479,7 +8504,10 @@ fn coarse_ground_after_a_fast_flight() {
             break;
         }
     }
-    eprintln!("COARSE as fine as wanted {fine_since:.2?} s after the landing");
+    eprintln!(
+        "COARSE as fine as wanted {fine_since:.2?} s after the landing; the view {levels:.3} levels s too coarse, until {:.2} s after it",
+        last_coarse - 7.0
+    );
 }
 
 /// While ground is wanted, what the view shows is counted and comes back
