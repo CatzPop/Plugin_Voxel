@@ -884,6 +884,64 @@ fn overhang_view_matches_canonical_cpu_ray_casts() {
     matches(&gpu, &planet, View::new(eye, forward, [320, 180]));
 }
 
+/// Small worlds seen whole from orbit: every ray that meets the ground on the
+/// CPU meets it as drawn. A chunk's raster box stands cells off its cube of
+/// the grid there, and a walk started at the cube passed the ground the
+/// seeding box overhung.
+#[test]
+fn a_small_world_seen_from_orbit_has_no_holes() {
+    let Some(gpu) = gpu() else { return };
+    let mut terrain = TerrainLayers::flat().heightfield();
+    terrain.layers = vec![Layer {
+        height_m: 110.0,
+        scale_km: 0.9,
+        octaves: 5,
+        persistence: 0.45,
+        ..Layer::new(LayerKind::Hills)
+    }];
+    for (radius, seed, toward, off) in [
+        (1_100.0, 11, DVec3::new(1.0, 1.0, 0.3), 1_000.0),
+        (1_100.0, 11, DVec3::ONE, 1_700.0),
+        (1_000.0, 12, DVec3::new(-1.0, 0.1, 1.0), 3_000.0),
+    ] {
+        let planet = Planet::new(PlanetRecipe {
+            radius_m: radius,
+            voxel_size_m: 1.0,
+            terrain: terrain.source(seed),
+            ..Default::default()
+        })
+        .unwrap();
+        let up = toward.normalize();
+        let eye = up * (radius + off);
+        let view = View::new(eye, -up.as_vec3(), [640, 360]);
+        let hits = World::new(gpu, &planet).settle(gpu, &planet, &view);
+        let view_proj = view.view_proj(&planet);
+        let (mut compared, mut holes) = (0, Vec::new());
+        for y in (0..view.size[1]).step_by(2) {
+            for x in (0..view.size[0]).step_by(2) {
+                let ray = view.pixel_dir(view_proj, x, y);
+                // Not the outline: a coarse cell's hill may let a ray by.
+                if eye.cross(ray).length() > 0.85 * radius {
+                    continue;
+                }
+                let cpu = planet.raycast(eye, ray, off + radius).expect("ground");
+                compared += 1;
+                let drawn = hits[(y * view.size[0] + x) as usize];
+                if !drawn.is_some_and(|h| (h.distance - cpu.distance).abs() < 60.0) {
+                    holes.push((x, y, cpu.cell, cpu.distance, drawn));
+                }
+            }
+        }
+        assert!(compared > 5_000, "{compared} pixels compared");
+        assert!(
+            holes.is_empty(),
+            "{off} m over {up:.2}: {} of {compared} pixels, the first {:?}",
+            holes.len(),
+            &holes[..holes.len().min(8)]
+        );
+    }
+}
+
 /// Finite and infinite planes, from the ground and from above.
 #[test]
 fn plane_views_match_canonical_cpu_ray_casts() {
@@ -7668,6 +7726,98 @@ fn pages_answer_rays_within_the_suns_disc_and_walk_another_suns() {
     }
 }
 
+/// A sun that has turned less than starts a new epoch: rays toward the far
+/// side of its disc, further from the epoch's sun than the disc is wide, are
+/// still answered by the pages, as they are under a still sun.
+#[test]
+fn a_turned_suns_disc_is_still_answered_by_the_pages() {
+    let Some(gpu) = gpu() else { return };
+    let (mut world, planet, view, eye, ground) = forest_ground(gpu, 0.02, false);
+    let before = epoch_sun(&world);
+    let up = eye.normalize();
+    let axis = before.cross(up).normalize();
+    let turned = glam::DQuat::from_axis_angle(axis, 0.0018).mul_vec3(before);
+    world.sun = turned.as_vec3();
+    world.frame(gpu, &planet, &view, None);
+    assert!(
+        epoch_sun(&world).distance(before) < 1e-6,
+        "the turn started a new epoch"
+    );
+    // 0.0199 from the sun, on the side away from the epoch's.
+    let away = (turned - before).normalize();
+    let edge = (turned + away * 0.0199).normalize();
+    let trace = |dir: DVec3| {
+        let rays: Vec<SceneRay> = ground
+            .iter()
+            .map(|&(p, n)| {
+                let mut r = leaving(eye, p, n, dir, 1.0);
+                r.cone = SceneRay::cone(0.25, 0.0, helio_frame_api::rays::stream::MASK_ALL);
+                r
+            })
+            .collect();
+        common::trace_stream(gpu, &world.chunks, RayClass::Occlusion, eye, &rays, None, 0).0
+    };
+    let (centre, edge) = (trace(turned), trace(edge));
+    let partly = |h: &[SceneHit]| {
+        h.iter()
+            .filter(|h| h.t < 0.0 && h.through()[0] < 1.0)
+            .count()
+    };
+    let near = centre
+        .iter()
+        .zip(&edge)
+        .filter(|(a, b)| (a.through()[0] - b.through()[0]).abs() <= 0.1)
+        .count();
+    assert!(
+        partly(&edge) > 0,
+        "the pages answered no ray at the disc's edge"
+    );
+    assert!(
+        near * 20 >= ground.len() * 19,
+        "{near} of {} near the centre's answers",
+        ground.len()
+    );
+}
+
+/// A turned sun's pages answer toward its disc only: under a disc of no
+/// width, rays toward the sun the epoch was traced for are walked once the
+/// sun has turned from it, and rays toward the sun now are still the pages'.
+#[test]
+fn a_turned_suns_pages_do_not_answer_toward_the_epochs_sun() {
+    let Some(gpu) = gpu() else { return };
+    let (mut world, planet, view, eye, ground) = forest_ground(gpu, 0.0, false);
+    let before = epoch_sun(&world);
+    let up = eye.normalize();
+    let axis = before.cross(up).normalize();
+    let turned = glam::DQuat::from_axis_angle(axis, 0.0018).mul_vec3(before);
+    world.sun = turned.as_vec3();
+    world.frame(gpu, &planet, &view, None);
+    assert!(
+        epoch_sun(&world).distance(before) < 1e-6,
+        "the turn started a new epoch"
+    );
+    let partly = |dir: DVec3| {
+        let rays: Vec<SceneRay> = ground
+            .iter()
+            .map(|&(p, n)| {
+                let mut r = leaving(eye, p, n, dir, 1.0);
+                r.cone = SceneRay::cone(0.25, 0.0, helio_frame_api::rays::stream::MASK_ALL);
+                r
+            })
+            .collect();
+        common::trace_stream(gpu, &world.chunks, RayClass::Occlusion, eye, &rays, None, 0)
+            .0
+            .iter()
+            .filter(|h| h.t < 0.0 && h.through()[0] < 1.0)
+            .count()
+    };
+    assert!(
+        partly(turned) > 0,
+        "the pages answered no ray toward the sun"
+    );
+    assert_eq!(partly(before), 0, "pages answered rays off the sun's disc");
+}
+
 /// Item 4. Rays of the pixels' visibility (`ORIGIN_SURFACE`) mark the pages
 /// they read, one ray in four a frame, at the level their width reads
 /// (`paged_occlusion`: texels at most half the width): metre-wide ones from
@@ -8815,11 +8965,11 @@ fn pixel_sun_rays_cost() {
     })
     .unwrap();
     let size = [1280u32, 720];
-    let view = ground_view(&planet, land(&planet, 4, 0.37, 0.61), size);
-    let eye = view.eye;
-    let up = eye.normalize();
+    let up = land(&planet, 4, 0.37, 0.61);
     let side = up.any_orthonormal_vector();
-    for degrees in [50.0f64, 32.0, 15.0] {
+    for (degrees, moving) in [(50.0f64, false), (32.0, false), (15.0, false), (32.0, true)] {
+        let mut view = ground_view(&planet, land(&planet, 4, 0.37, 0.61), size);
+        let mut eye = view.eye;
         let a = degrees.to_radians();
         let sun = (up * a.sin() + (side * 0.6 + up.cross(side) * 0.8) * a.cos()).normalize();
         let mut world = ray_world_with(gpu, &planet, Capacity::default());
@@ -8827,35 +8977,39 @@ fn pixel_sun_rays_cost() {
         world.sun_occlusion = true;
         world.settle(gpu, &planet, &view);
         world.settle_sun_pages(gpu, &planet, &view);
-        let m = view.view_proj(&planet);
-        let first: Vec<SceneRay> = (0..size[0] * size[1])
-            .map(|k| {
-                let dir = view.pixel_dir(m, k % size[0], k / size[0]);
-                common::scene_ray(eye, eye, dir, 1e30, 0.0)
-            })
-            .collect();
-        let (hits, surfaces) =
-            common::trace_stream(gpu, &world.chunks, RayClass::Nearest, eye, &first, None, 0);
         let mut next = units(0xbb67_ae85_84ca_a73b);
-        // A ray a pixel; none (no reach) from the sky and faces turned away.
-        let rays: Vec<SceneRay> = first
-            .iter()
-            .enumerate()
-            .map(|(k, r)| {
-                let none = SceneRay { t_max: 0.0, ..*r };
-                let Some((t, false)) = terrain_hit(&hits[k]) else {
-                    return none;
-                };
-                let n = DVec3::from_array(unpack_unit(surfaces[k].face).map(f64::from));
-                if n.dot(sun) <= 0.0 {
-                    return none;
-                }
-                let dir = DVec3::from_array(r.dir.map(f64::from));
-                let toward = (sun + next() * 0.0046).normalize();
-                let width = (t * dir.dot(view.forward.as_dvec3()) * view.pixel_angle()) as f32;
-                leaving(eye, eye + dir * t, n, toward, width)
-            })
-            .collect();
+        let mut pixel_rays = |world: &World, view: &View| {
+            let eye = view.eye;
+            let m = view.view_proj(&planet);
+            let first: Vec<SceneRay> = (0..size[0] * size[1])
+                .map(|k| {
+                    let dir = view.pixel_dir(m, k % size[0], k / size[0]);
+                    common::scene_ray(eye, eye, dir, 1e30, 0.0)
+                })
+                .collect();
+            let (hits, surfaces) =
+                common::trace_stream(gpu, &world.chunks, RayClass::Nearest, eye, &first, None, 0);
+            // A ray a pixel; none (no reach) from the sky and faces turned away.
+            first
+                .iter()
+                .enumerate()
+                .map(|(k, r)| {
+                    let none = SceneRay { t_max: 0.0, ..*r };
+                    let Some((t, false)) = terrain_hit(&hits[k]) else {
+                        return none;
+                    };
+                    let n = DVec3::from_array(unpack_unit(surfaces[k].face).map(f64::from));
+                    if n.dot(sun) <= 0.0 {
+                        return none;
+                    }
+                    let dir = DVec3::from_array(r.dir.map(f64::from));
+                    let toward = (sun + next() * 0.0046).normalize();
+                    let width = (t * dir.dot(view.forward.as_dvec3()) * view.pixel_angle()) as f32;
+                    leaving(eye, eye + dir * t, n, toward, width)
+                })
+                .collect::<Vec<SceneRay>>()
+        };
+        let mut rays = pixel_rays(&world, &view);
         // The pages the rays read are traced once asked for, one ray in four a
         // frame.
         let asked = vec![SceneHit::ask(0, SceneHit::ORIGIN_SURFACE); rays.len()];
@@ -8882,7 +9036,34 @@ fn pixel_sun_rays_cost() {
             );
             world.frame(gpu, &planet, &view, None);
         }
-        world.settle_sun_pages(gpu, &planet, &view);
+        if moving {
+            // 10 m/s over the ground at 30 frames a second, two seconds long,
+            // each frame's rays asking for what they read.
+            let ahead =
+                (view.forward.as_dvec3() - up * view.forward.as_dvec3().dot(up)).normalize();
+            for _ in 0..60 {
+                let to = planet.surface_point((view.eye + ahead / 3.0).normalize(), 1.7);
+                view.eye = to;
+                world.frame(gpu, &planet, &view, None);
+                rays = pixel_rays(&world, &view);
+                common::trace_stream(
+                    gpu,
+                    &world.chunks,
+                    RayClass::Occlusion,
+                    to,
+                    &rays,
+                    Some(&asked),
+                    0,
+                );
+            }
+            eye = view.eye;
+            eprintln!(
+                "SUNRAYS after two seconds at 10 m/s: {:?}",
+                world.chunks.sun_page_stats()
+            );
+        } else {
+            world.settle_sun_pages(gpu, &planet, &view);
+        }
         let pages = world.chunks.read_sun_occlusion().expect("drawn");
         let finest = pages.frame.info[0];
         let wide = |r: &SceneRay| r.width() >= finest;
@@ -9003,7 +9184,7 @@ fn pixel_sun_rays_cost() {
                 times[times.len() / 2],
                 times[0],
             );
-            if name == "narrow" {
+            if name == "narrow" && !moving {
                 // What the pages answer that was walked before.
                 let (mut n, mut lit, mut was, mut off) = (0, 0.0, 0.0, 0);
                 for (k, a) in answers.iter().enumerate() {
