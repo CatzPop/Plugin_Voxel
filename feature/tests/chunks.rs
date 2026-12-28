@@ -133,6 +133,8 @@ struct World {
     /// The projection jittered each frame as Helio's (`r1_r2_jitter`): the
     /// next frame's place in the jitter's sequence.
     jitter: Option<u64>,
+    /// How fast the eye moves (m/s), as the pass tells the planner.
+    velocity: DVec3,
     /// The last frame's view-projection and jitter (NDC).
     last: Option<(Mat4, glam::Vec2)>,
     /// Milliseconds the last frame took: its update, its draw recorded, its
@@ -158,6 +160,7 @@ impl World {
             scene_depth: None,
             sun_occlusion: false,
             jitter: None,
+            velocity: DVec3::ZERO,
             last: None,
             spent: [0.0; 4],
         }
@@ -230,7 +233,7 @@ impl World {
         let stats = self.chunks.update(
             &mut recorder,
             view.eye,
-            DVec3::ZERO,
+            self.velocity,
             Some(cone),
             self.frame,
             config,
@@ -8290,6 +8293,7 @@ fn load_in_from_a_new_world() {
         scene_depth: None,
         sun_occlusion: false,
         jitter: None,
+        velocity: DVec3::ZERO,
         last: None,
         spent: [0.0; 4],
     };
@@ -8413,6 +8417,7 @@ fn coarse_ground_after_a_fast_flight() {
         scene_depth: None,
         sun_occlusion: false,
         jitter: None,
+        velocity: DVec3::ZERO,
         last: None,
         spent: [0.0; 4],
     };
@@ -8432,7 +8437,7 @@ fn coarse_ground_after_a_fast_flight() {
         (0u32, 0.0f64, [0.0; 6], 0.0f64, 0);
     let (mut spent, mut grew) = ([0.0; 4], 0.0);
     let mut fine_since = None;
-    let (mut last, mut seen_coarse) = (0.0, 0.0);
+    let (mut last, mut eye, mut seen_coarse) = (0.0, at(0.0).eye, 0.0);
     loop {
         let t = began.elapsed().as_secs_f64();
         // As `ChunkPass` paces it on a 60 Hz display.
@@ -8441,8 +8446,10 @@ fn coarse_ground_after_a_fast_flight() {
             generate_ms: config.generate_ms.map(|ms| ms * share),
             ..config
         };
-        let stats = world.frame_with(gpu, &planet, &at(t), &config);
-        (last, seen_coarse) = (t, stats.coarse_share);
+        let view = at(t);
+        world.velocity = (view.eye - eye) / (t - last).max(1e-3);
+        let stats = world.frame_with(gpu, &planet, &view, &config);
+        (last, eye, seen_coarse) = (t, view.eye, stats.coarse_share);
         let took = (began.elapsed().as_secs_f64() - t) * 1e3;
         if t - read >= 0.1 {
             let off = std::time::Instant::now();
@@ -8478,7 +8485,7 @@ fn coarse_ground_after_a_fast_flight() {
         if (t * 4.0) as u32 > slot {
             let cpu = parts.map(|v| (v * 10.0).round() / 10.0);
             eprintln!(
-                "COARSE {:5.2} s: {frames:3} frames, longest {longest:6.1} ms (CPU parts {cpu:?}), plan {age} frames old, {:5.1}% coarse, {} waiting; largest cell {:.1} px at level {}, wanted {:.2} times as large",
+                "COARSE {:5.2} s: {frames:3} frames, longest {longest:6.1} ms (CPU parts {cpu:?}), plan {age} frames old, {:5.1}% coarse, {} waiting; largest cell {:.1} px at level {}, wanted {:.2} times as large; {levels:.3} levels s so far",
                 f64::from(slot) / 4.0,
                 100.0 * coarse,
                 stats.requests,
