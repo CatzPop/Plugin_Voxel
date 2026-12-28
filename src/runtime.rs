@@ -1,6 +1,7 @@
 //! What the voxel plugin registers for a game (and the editor): every
 //! runtime contribution, grouped by the engine seam it plugs into.
 
+use engine_backend::scene::level_streaming::sources::AreaReadyRegistration;
 use engine_backend::scene::{ClassSpec, ComponentsBuilder};
 use helio_component::GroundMaterialNames;
 use helio_voxel_world::terrain::material;
@@ -83,6 +84,13 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         origin: p.origin(),
         name: "voxel.terrain",
         sources: voxel_component::solids::sources,
+    });
+
+    // Whether there is ground to stand on yet, for who waits to go somewhere.
+    p.add(AreaReadyRegistration {
+        origin: p.origin(),
+        name: "voxel.ground",
+        is_ready: voxel_component::area_ready::is_ready,
     });
 
     // The rocks of asteroid fields and what fell off terrains, for physics.
