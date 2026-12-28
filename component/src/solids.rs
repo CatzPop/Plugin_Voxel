@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use glam::{DVec3, Vec3};
-use helio_voxel_world::queries::{changed_places, BrickKey, Resident, WorldQueries, QUERY_BRICK};
+use helio_voxel_world::queries::{BrickKey, QUERY_BRICK, Resident, WorldQueries, changed_places};
 use helio_voxel_world::terrain::material;
 use helio_voxel_world::{Cell, Grid, Matter, Planet, RayHit, Standing, VolumeTransform};
 use pulsar_scenedb::{Entity, World};
@@ -493,8 +493,8 @@ pub fn sources(world: &World, out: &mut Vec<PlacedSource>) {
 mod tests {
     use super::*;
     use glam::DQuat;
-    use helio_voxel_world::edits::{Brush, BrushOp, BrushShape};
     use helio_voxel_world::PlanetRecipe;
+    use helio_voxel_world::edits::{Brush, BrushOp, BrushShape};
     use pulsar_scene_model::attachments::ComponentOwner;
     use pulsar_solids::round::OnFace;
 
