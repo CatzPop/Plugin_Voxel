@@ -273,6 +273,11 @@ footprint at a time (1.6 ms for the 11,700 nodes of a settled ground view,
   over analytic ground, at 100 chunks a plan) the levels missing over the
   view, summed over time, fall from 0.97 to 0.36 after a jump, from 1.19 to
   0.59 in a fall from 130 km and from 0.10 to 0.02 in a half turn.
+- **The planner's thread says which terrain each request reads**
+  (`region_keys.rs`): its regions are a function of the volume's terrain
+  alone, found with the plan and kept for the next, so the frame only looks
+  up whether they are resident. It works them out itself only for the few
+  footprints an edit makes urgent.
 - **Release.** Chunks out of the cut for `RELEASE_FRAMES` (300) go,
   `MAX_RELEASE` a plan, longest out first; past the budget, any out of it
   for `IDLE_FRAMES` (32).
@@ -379,7 +384,9 @@ stand-ins:
   polygons hundreds of metres across for seconds after a big stroke).
   Rock a ray meets (Solid nodes) draws the brush that filled
   it or the volume's rock (`Planet::rock_material`, in the table entry):
-  it drew material 0, magenta, where an edit uncovered it.
+  it drew material 0, magenta, where an edit uncovered it. Which rock that
+  is takes terrain made at a spot (seconds on a busy processor): it is found
+  off the frame, and the volume is drawn once it is, as with its pipelines.
 - Changed baked columns regenerate the nodes over them within the budget.
 - Sync is incremental: the large layer's faces live in shared runs
   (`Faces`) and their index in runs merged like a binary counter
@@ -532,7 +539,9 @@ not evicted before it is gone.
    it (`clear_from`): twelve rings about the eye's vertical, each twice as
    wide as the last, say how high the cut stands in them (`tops.rs`, from
    the table's content boxes; found again when the eye has moved a little,
-   raised by the nodes drawn since). It is the same answer sooner: a ray
+   raised by the nodes drawn since; heights along that vertical, so that the
+   far side of a planet, about the same vertical, is a diameter under the
+   eye). It is the same answer sooner: a ray
    toward a sun 50 degrees up climbed 6 to 8 boxes of air to a ceiling the
    planet's highest mountain sets, and now ends after 2 or 3. A ray ends a thousandth past its
    pixel's mesh (`MESH_MARGIN`; the shading tells which of a mesh and a hit

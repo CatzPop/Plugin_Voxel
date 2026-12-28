@@ -26,6 +26,7 @@
 //! footprints, ranges and edits. The GPU work lives in `chunks`.
 
 use super::classify::{Class, EditView, Footprint, Kind, NodeKey, Ranges};
+use super::region_keys::{FootprintRegions, KeyCache, RegionKeys};
 use super::shown::Shares;
 use super::{tile_distance, Eye, CHUNK};
 use crate::grid::Grid;
@@ -246,6 +247,8 @@ pub struct Plan {
     /// Nodes to generate, most wanted first, those of a footprint together
     /// (at most `MAX_REQUESTS`).
     pub requests: Vec<NodeKey>,
+    /// The terrain regions each footprint of `requests` reads, in their order.
+    pub regions: Vec<RegionKeys>,
     /// Nodes waiting to be generated in all.
     pub waiting: usize,
     /// Footprints that would be refined or coarsened now wait for the next
@@ -1288,6 +1291,11 @@ fn requests(mut wanted: Vec<(Want, NodeKey)>) -> Vec<NodeKey> {
     groups.concat()
 }
 
+/// Whether two of a plan's requests are of one footprint: they come together.
+pub fn same_footprint(a: &NodeKey, b: &NodeKey) -> bool {
+    a.footprint() == b.footprint()
+}
+
 /// Footprints along a face edge at `level`.
 pub fn tiles_at(grid: &Grid, level: u32) -> i32 {
     ((grid.cells() >> level) + CHUNK - 1) / CHUNK
@@ -1393,6 +1401,7 @@ enum Change {
         range: (i32, i32),
         config: PlanConfig,
         edits: Arc<EditView>,
+        regions: FootprintRegions,
     },
     Remove(u16),
     /// The settings or the view's pixel angle changed.
@@ -1414,6 +1423,8 @@ struct Job {
 struct Planning {
     grid: Grid,
     planner: Planner,
+    /// The terrain regions of what it asks for (none: a planner alone).
+    regions: Option<KeyCache>,
 }
 
 /// The planners of a world's volumes on their own thread: a job at a time
@@ -1452,11 +1463,13 @@ impl Worker {
                                 range,
                                 config,
                                 edits,
+                                regions,
                             } => {
                                 planning.insert(
                                     volume,
                                     Planning {
                                         grid,
+                                        regions: Some(KeyCache::new(regions)),
                                         planner: Planner::new(volume, &grid, range, config, edits),
                                     },
                                 );
@@ -1561,6 +1574,7 @@ impl Worker {
         range: (i32, i32),
         config: PlanConfig,
         edits: Arc<EditView>,
+        regions: FootprintRegions,
     ) {
         self.changes.push(Change::Add {
             volume,
@@ -1568,6 +1582,7 @@ impl Worker {
             range,
             config,
             edits,
+            regions,
         });
     }
 
@@ -1681,6 +1696,11 @@ fn fit(
     for v in volumes {
         v.plan.requests.truncate(room);
         room -= v.plan.requests.len();
+        let regions = planning.get_mut(&v.volume);
+        if let Some(regions) = regions.and_then(|p| p.regions.as_mut()) {
+            let footprints = v.plan.requests.chunk_by(same_footprint);
+            v.plan.regions = footprints.map(|f| regions.keys(f[0].footprint())).collect();
+        }
     }
 }
 
@@ -1756,7 +1776,14 @@ mod tests {
             let planner = Planner::new(0, &grid, (-2000, 2000), config, Arc::new(no_edits(&grid)));
             Self {
                 grid,
-                planning: FxHashMap::from_iter([(0, Planning { grid, planner })]),
+                planning: FxHashMap::from_iter([(
+                    0,
+                    Planning {
+                        grid,
+                        planner,
+                        regions: None,
+                    },
+                )]),
                 scale: Scale::new(),
                 frame: 0,
                 budget: usize::MAX,
@@ -2468,6 +2495,64 @@ mod tests {
                 sim.resident.len(),
                 sim.drawn.len(),
                 visits / ms.len(),
+            );
+        }
+    }
+
+    /// What finding how high the ground stands about the eye costs
+    /// (`DrawnSet::tops`, `--ignored --nocapture`): a crossing low over the
+    /// ground and a descent, at sixty frames a second.
+    #[test]
+    #[ignore]
+    fn tops_cost() {
+        use super::super::drawn::{DrawnSet, NodeChunk};
+        for name in ["crossing", "descent"] {
+            let mut sim = Sim::new();
+            let path = |t: f64, sim: &Sim| match name {
+                "crossing" => sim.at(10_000.0 * t, 0.0, 400.0),
+                _ => sim.at(0.0, 0.0, 130.0 + 2.0 * 50_000.0f64.powf(1.0 - t / 5.0)),
+            };
+            let mut set = DrawnSet::new(1 << 18, 1 << 19);
+            set.set_volume(0, sim.grid);
+            let eye = path(0.0, &sim);
+            sim.settle(eye, None);
+            let mut added: Vec<_> = sim.drawn.iter().map(|(k, v)| (*k, *v)).collect();
+            let mut removed = Vec::new();
+            let (mut ms, mut slot, mut over, mut updates) = (Vec::new(), 0, 0.0, 0.0);
+            for n in 1..300 {
+                let started = std::time::Instant::now();
+                set.update(
+                    &added,
+                    &removed,
+                    &rustc_hash::FxHashSet::default(),
+                    n,
+                    |k| {
+                        slot += 1;
+                        let highest = sim.measure(k.footprint()).into_iter().flatten();
+                        let hi = highest.map(|r| r.1).max().unwrap_or(0) - k.cz * CHUNK;
+                        let z = (0.0, f64::from(hi.clamp(1, CHUNK)));
+                        Some(NodeChunk { slot, z })
+                    },
+                );
+                if n > 1 {
+                    updates += started.elapsed().as_secs_f64() * 1e3 / 298.0;
+                }
+                let eye = path(n as f64 / 60.0, &sim);
+                let started = std::time::Instant::now();
+                let tops = set.tops(0, eye);
+                ms.push(started.elapsed().as_secs_f64() * 1e3);
+                over += f64::from(tops[0]) / 299.0;
+                let plan = sim.step(eye, DVec3::ZERO, None);
+                (added, removed) = (plan.added, plan.removed);
+            }
+            let mean = ms.iter().sum::<f64>() / ms.len() as f64;
+            ms.sort_by(f64::total_cmp);
+            eprintln!(
+                "tops_cost {name}: ms mean {mean:.3} p50 {:.3} p95 {:.3} max {:.3}; {} drawn, {updates:.2} ms an update; the first ring's top {over:.1} m over the eye",
+                ms[ms.len() / 2],
+                ms[ms.len() * 95 / 100],
+                ms[ms.len() - 1],
+                sim.drawn.len(),
             );
         }
     }

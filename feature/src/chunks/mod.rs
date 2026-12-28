@@ -16,6 +16,7 @@ pub mod classify;
 mod cut;
 mod drawn;
 mod kernels;
+mod region_keys;
 mod shown;
 mod targets;
 mod tops;
@@ -3186,6 +3187,7 @@ impl ChunkWorld {
         vol: &mut volumes::Volume,
         fp: Footprint,
         czs: &[i32],
+        regions: &region_keys::RegionKeys,
         batch: &mut GenBatch,
         readback: &mut Readback,
         evictions: &mut Vec<u32>,
@@ -3241,8 +3243,7 @@ impl ChunkWorld {
         // The terrain's regions over the footprint (its streams), resident
         // while its tiles and chunks generate (made off the frame: the
         // footprint waits for them).
-        let keys = vol.region_keys(fp);
-        if !vol.regions.reserve(&keys, self.frame_now) {
+        if !vol.regions.reserve(regions, self.frame_now) {
             return 0;
         }
         // A footprint to compute keeps its candidate blocks this frame.
@@ -3846,6 +3847,7 @@ impl ChunkWorld {
                     vol.height_layers,
                     config.plan,
                     vol.edits.clone(),
+                    vol.footprint_regions.clone(),
                 );
                 vol.edits_unsent = None;
             }
@@ -4282,10 +4284,12 @@ impl ChunkWorld {
                 break;
             }
             vol.stale.remove(&key);
+            let regions = vol.footprint_regions.keys(key.footprint());
             if self.queue_footprint(
                 &mut vol,
                 key.footprint(),
                 &[key.cz],
+                &regions,
                 &mut batch,
                 &mut readback,
                 &mut evictions,
@@ -4311,9 +4315,10 @@ impl ChunkWorld {
         // footprints the next frames may reach, are asked for in the same
         // order (they are made off the frame).
         vol.regions.admit(self.frame_now);
-        let footprints = requests.chunk_by(|a, b| a.footprint() == b.footprint());
+        let regions = std::mem::take(&mut vol.plan.regions);
+        let footprints = requests.chunk_by(residency::same_footprint);
         let mut room = true;
-        for wanted in footprints.take(4 * most) {
+        for (wanted, keys) in footprints.zip(&regions).take(4 * most) {
             // Generated since that plan.
             let czs: Vec<i32> = wanted
                 .iter()
@@ -4324,9 +4329,8 @@ impl ChunkWorld {
                 continue;
             }
             let fp = wanted[0].footprint();
-            let keys = vol.region_keys(fp);
             room &= !full(&batch);
-            if !vol.regions.request(&keys) || !room {
+            if !vol.regions.request(keys) || !room {
                 continue;
             }
             // One that has to wait (for its candidate blocks) lets the next
@@ -4335,6 +4339,7 @@ impl ChunkWorld {
                 &mut vol,
                 fp,
                 &czs,
+                keys,
                 &mut batch,
                 &mut readback,
                 &mut evictions,
@@ -4343,7 +4348,7 @@ impl ChunkWorld {
             // (Past the frame's candidate blocks, those that need none more.)
             room = !stats.out_of_slots;
         }
-        vol.plan.requests = requests;
+        (vol.plan.requests, vol.plan.regions) = (requests, regions);
         drop(requests_scope);
         let GenBatch {
             computed,
@@ -4805,7 +4810,8 @@ impl ChunkWorld {
         for &(key, kind) in &added {
             if kind != Kind::Mixed {
                 if let Some(vol) = self.volumes[usize::from(key.volume)].as_ref() {
-                    let rock = vol.edits.added_material(key).map_or(vol.rock, |m| m as u8);
+                    let own = vol.rock.ready().expect("drawn once it is known").0;
+                    let rock = vol.edits.added_material(key).map_or(own, |m| m as u8);
                     self.drawn_set.set_rock(key, rock);
                 }
             }
@@ -5856,7 +5862,7 @@ impl ChunkWorld {
                 .volumes
                 .iter()
                 .flatten()
-                .all(|v| v.gen.ready().is_some())
+                .all(|v| v.gen.ready().is_some() && v.rock.ready().is_some())
             && (0..Form::COUNT).all(|form| {
                 !forms[form]
                     || (built(&self.pipelines[form]) && (!across || built(&self.cross[form])))
@@ -5871,6 +5877,7 @@ impl ChunkWorld {
             self.base.wait()?;
             for v in self.volumes.iter().flatten() {
                 v.gen.wait()?;
+                v.rock.wait()?;
             }
             for c in self.pipelines.iter().flatten() {
                 c.wait()?;
