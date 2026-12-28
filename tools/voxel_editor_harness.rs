@@ -93,6 +93,7 @@ use voxel_plugin as _;
 // The kinds a voxel world composes register through their roots, and the
 // pipelines a level runs (the editor's) through the default pipelines'.
 use default_pipelines_plugin as _;
+use fluids_plugin as _;
 use fog_plugin as _;
 use foliage_plugin as _;
 use gi_plugin as _;
@@ -107,7 +108,7 @@ use engine_backend::subsystems::render::{
     EditorCameraState, HelioRenderer, PendingPointerEvent, ToolRay,
 };
 use pulsar_events::{EventHub, FlushPoint};
-use pulsar_world_registry::{ComponentRuntimeState, tick_live_components};
+use pulsar_world_registry::{ComponentRuntimeState, SessionKind, tick_live_components};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -955,7 +956,9 @@ fn main() {
             "play" => {
                 let events = EventHub::new();
                 pulsar_world_registry::register_component_events(&events).expect("events");
-                h.play = Some((ComponentRuntimeState::default(), events, Instant::now()));
+                // As the editor plays it: a headless game draws no fluid.
+                let state = ComponentRuntimeState::new(SessionKind::PlayInEditor);
+                h.play = Some((state, events, Instant::now()));
                 h.play_step = number(1, 0.1) as f32;
                 // The game has begun: what is dug from here on is dug in it.
                 h.frame();
