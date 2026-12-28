@@ -93,6 +93,7 @@ use voxel_plugin as _;
 // The kinds a voxel world composes register through their roots, and the
 // pipelines a level runs (the editor's) through the default pipelines'.
 use default_pipelines_plugin as _;
+use fluids_plugin as _;
 use fog_plugin as _;
 use foliage_plugin as _;
 use gi_plugin as _;
