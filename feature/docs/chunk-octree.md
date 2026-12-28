@@ -257,22 +257,36 @@ footprint at a time (1.6 ms for the 11,700 nodes of a settled ground view,
   beside the eye with a quarter behind it stayed a level 2 block until all
   else was fine.)
 - **What shows most comes first** (`Want`). Requests go by the share of the
-  view their footprint covers times how much too coarse it is; then what is
-  out of view, by its error. The share is counted on the GPU from the hits of
-  a frame that still wants ground (`shown.rs`, `chunk_shown.wgsl`: one pixel
-  of every 16x16, 8100 at 1080p) and read back without waiting, so it is some
-  frames old: ground refined since takes its part of the coarser one's, and
-  ground the eye nears counts as large as it will look in
-  `prefetch_seconds`. Hidden ground counts as if a little of it showed
-  (`UNCOVERED`), by how far the eye moves for its distance: none for an eye
-  that stays, where it comes last in view. The count only orders the
-  requests, never what is refined: hidden ground still gets as fine as the
-  rest (see *One rule*). Before, the coarsest in the view cone went first,
-  whatever hid it: with ridges about, most of what was generated after a turn
-  or a jump did not show. In `coarse_view_of_every_flight` (a planner
-  over analytic ground, at 100 chunks a plan) the levels missing over the
-  view, summed over time, fall from 0.97 to 0.36 after a jump, from 1.19 to
-  0.59 in a fall from 130 km and from 0.10 to 0.02 in a half turn.
+  view their footprint will cover from where the eye goes, times how much too
+  coarse it is; then what is out of view, by its error. Which footprints show
+  at all is counted on the GPU from the hits of a frame that still wants
+  ground (`shown.rs`, `chunk_shown.wgsl`: one pixel of every 16x16, 8100 at
+  1080p) and read back without waiting. It is some frames old, so only that is
+  taken from it, not how much of the view each had: a landing eye may be half
+  as high by then, and the ground under it covers four times as much. Ground
+  refined since shows if the coarser one did. Hidden ground counts as if a
+  little of it showed (`UNCOVERED`), by how far the eye moves for its
+  distance: none for an eye that stays, where it comes last in view. The count
+  only orders the requests, never what is refined: hidden ground still gets as
+  fine as the rest (see *One rule*). Before, the coarsest in the view cone
+  went first, whatever hid it: with ridges about, most of what was generated
+  after a turn or a jump did not show.
+
+  `coarse_view_of_every_flight` flies a planner over analytic ground: levels
+  missing over the view, summed over time, at 100 chunks a plan, with the
+  coarsest first and with this order:
+
+  | Flight | 60 plans a second, counts 3 late | 30 a second, 5 late |
+  |---|---|---|
+  | Somewhere else at once | 0.97, 0.42 | 2.18, 1.22 |
+  | 130 km down in 3 s | 1.02, 0.52 | 2.18, 1.66 |
+  | 90 km along in 3 s | 6.91, 4.85 | 8.74, 6.42 |
+  | Half a turn in 0.5 s | 0.10, 0.02 | 0.21, 0.05 |
+- **A falling eye ends up over the ground** (`Planner::travel`). Where the eye
+  will be in `prefetch_seconds` is taken half way down to the ground at most:
+  at its present speed one that lands would be deep under it, from where no
+  ground has the size or distance it is about to have (1.19 and 2.38 levels
+  s in the fall above without this, the coarsest first).
 - **The planner's thread says which terrain each request reads**
   (`region_keys.rs`): its regions are a function of the volume's terrain
   alone, found with the plan and kept for the next, so the frame only looks

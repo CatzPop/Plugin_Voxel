@@ -19,19 +19,18 @@
 //! (rock or air) until its chunk comes.
 //!
 //! What it asks for comes in the order of what it shows ([`Want`]): the ground
-//! covering most of the view, times how much too coarse it is, first. That
-//! only orders the requests.
+//! that will cover most of the view, times how much too coarse it is, first,
+//! and what the view hides after it. That only orders the requests.
 //!
 //! Plans walk the whole cut, on a [`Worker`] thread: pure CPU logic over
 //! footprints, ranges and edits. The GPU work lives in `chunks`.
 
 use super::classify::{Class, EditView, Footprint, Kind, NodeKey, Ranges};
 use super::region_keys::{FootprintRegions, KeyCache, RegionKeys};
-use super::shown::Shares;
 use super::{tile_distance, Eye, CHUNK};
 use crate::grid::Grid;
 use glam::DVec3;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -84,12 +83,12 @@ const MAX_RELEASE: usize = 4096;
 const MAX_SWITCHES: usize = 2048;
 
 /// Ground the view does not show may come into it as the eye moves: counted as
-/// if it showed this share of its size, for a move as long as it is away. (A
-/// thirty-second to a half do alike in `coarse_view_of_every_flight`; without
-/// it a fast low flight finds a fifth more coarse ground behind the ridges.)
+/// if it showed this share of its size, for a move as long as it is away. (With
+/// a half, `coarse_view_of_every_flight` finds a tenth less coarse ground in a
+/// low flight and up to a fifth more in a fall.)
 const UNCOVERED: f64 = 0.125;
 
-/// Levels up a footprint looks for what the view shows of it: more than the
+/// Levels up a footprint looks for whether the view shows it: more than the
 /// cut refines at a place while a count is on its way.
 const SHOWN_LEVELS: usize = 4;
 
@@ -295,7 +294,7 @@ impl Switches {
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Want {
     turn: Turn,
-    /// In view: the share of the view it covers, or may soon, times `error`.
+    /// In view: the share of the view it will cover, or may, times `error`.
     gain: f64,
     /// How much too coarse what is drawn in its place is.
     error: f64,
@@ -326,7 +325,7 @@ struct Visit<'a> {
     /// The view cone's cosine, widened by [`VIEW_GUARD`].
     guarded: f64,
     /// The view's solid angle, how far the eye goes between the two, and how
-    /// high the second is (m).
+    /// high the second is over the grid's surface (m).
     solid: f64,
     travel: f64,
     height: f64,
@@ -354,11 +353,12 @@ struct Seen {
     /// The pixels they cover from the eye now.
     pixels: f64,
     in_view: bool,
-    /// How many times larger it will look from where the eye goes.
-    nears: f64,
-    /// The share of the view it may cover once the eye is there, where it is
-    /// hidden now ([`UNCOVERED`]; 0 for an eye that stays).
-    may_show: f64,
+    /// The share of the view it covers from where the eye goes, nothing in
+    /// front of it.
+    covers: f64,
+    /// The part of that counted where the view does not show it now
+    /// ([`UNCOVERED`]; 0 for an eye that stays).
+    uncovers: f64,
 }
 
 /// The planner of a volume: its footprints as a tree, whose cut is walked
@@ -384,9 +384,9 @@ pub struct Planner {
     changes: FxHashMap<NodeKey, [Option<Kind>; 2]>,
     /// Chunks of nodes the tree lost, to evict.
     orphans: Vec<NodeKey>,
-    /// The share of the view each footprint's chunks showed when that was
-    /// last counted (`shown.rs`).
-    shown: FxHashMap<Footprint, f32>,
+    /// The footprints the view showed when that was last counted
+    /// (`shown.rs`).
+    shown: FxHashSet<Footprint>,
 }
 
 /// The quarters of a footprint, as [`Branch::children`] and
@@ -424,7 +424,7 @@ impl Planner {
             held: 0,
             changes: FxHashMap::default(),
             orphans: Vec::new(),
-            shown: FxHashMap::default(),
+            shown: FxHashSet::default(),
         };
         let n = planner.tiles[root_level as usize];
         for &face in grid.faces() {
@@ -454,9 +454,9 @@ impl Planner {
         self.config = config;
     }
 
-    /// What the view shows of each footprint, counted anew.
-    pub fn set_shown(&mut self, shares: Shares) {
-        self.shown = shares.into_iter().collect();
+    /// The footprints the view shows, counted anew.
+    pub fn set_shown(&mut self, shown: Vec<Footprint>) {
+        self.shown = shown.into_iter().collect();
     }
 
     /// The edits changed: roots cover them, and the footprints
@@ -723,15 +723,54 @@ impl Planner {
         let top = mixed.last().map_or(0, |m| m.1 + 1);
         let above = v.height - f64::from(top) * size;
         let angle = (size / near[1]).powi(2) * (above / near[1]).clamp(0.02, 1.0);
-        let uncovers = (v.travel / near[1]).min(1.0) * UNCOVERED;
         Some(Seen {
             error: if in_view { error } else { error / OUT_OF_VIEW },
             pixels: cell / near[0],
             in_view,
-            // (Finite: ground past the horizon now is infinitely far.)
-            nears: (near[0] / near[1]).powi(2).clamp(1.0, f64::MAX),
-            may_show: (angle / v.solid).min(1.0) * uncovers,
+            covers: (angle / v.solid).min(1.0),
+            uncovers: (v.travel / near[1]).min(1.0) * UNCOVERED,
         })
+    }
+
+    /// How far an eye at `eye` moving at `velocity` goes in
+    /// `prefetch_seconds`: down to half way to the ground at most. One that
+    /// falls to the ground slows down over it, and from under it nothing has
+    /// the size or the distance it is about to have.
+    fn travel(&self, grid: &Grid, eye: DVec3, velocity: DVec3) -> DVec3 {
+        let travel = velocity * self.config.prefetch_seconds;
+        let up = grid.up(eye);
+        let falls = -travel.dot(up);
+        match self.over_ground(grid, eye) {
+            Some(over) if falls > over * 0.5 => travel + up * (falls - over * 0.5),
+            _ => travel,
+        }
+    }
+
+    /// How high `eye` is over the highest ground near under it, in the finest
+    /// footprint of the cut whose ground is measured (none: under it).
+    fn over_ground(&self, grid: &Grid, eye: DVec3) -> Option<f64> {
+        let (cell, _) = grid.locate(eye);
+        let volume = self.branches[*self.roots.first()? as usize].fp.volume;
+        let mut top = None;
+        for level in (0..=self.root_level).rev() {
+            let fp = Footprint {
+                volume,
+                face: cell.face,
+                level,
+                cx: (cell.i >> level) / CHUNK,
+                cy: (cell.j >> level) / CHUNK,
+            };
+            let Some(b) = self.index.get(&fp).map(|&i| &self.branches[i as usize]) else {
+                break;
+            };
+            if b.exact {
+                top = Some(f64::from(b.ranges.1) * grid.level_size(level));
+            }
+            if !b.open {
+                break;
+            }
+        }
+        Some(grid.height(eye) - top?).filter(|&over| over > 0.0)
     }
 
     /// Plan for an eye at `eye` moving at `velocity`: walk the cut from the
@@ -754,7 +793,7 @@ impl Planner {
                 .min(std::f64::consts::PI)
                 .cos()
         });
-        let travel = velocity * self.config.prefetch_seconds;
+        let travel = self.travel(grid, eye, velocity);
         let mut v = Visit {
             grid,
             eyes: [Eye::new(grid, eye), Eye::new(grid, eye + travel)],
@@ -983,29 +1022,21 @@ impl Planner {
             .sum()
     }
 
-    /// The share of the view branch `i` showed when last counted: its own
-    /// chunks, or its part of those it was refined out of since.
-    fn shown(&self, mut i: u32) -> f64 {
-        let mut part = 1.0;
-        for _ in 0..=SHOWN_LEVELS {
-            let b = &self.branches[i as usize];
-            if let Some(&share) = self.shown.get(&b.fp) {
-                return f64::from(share) * part;
-            }
-            if b.parent == NONE {
-                break;
-            }
-            i = b.parent;
-            part *= 0.25;
-        }
-        0.0
+    /// Whether the view showed branch `i` when that was last counted: its own
+    /// chunks, or those it was refined out of since.
+    fn shown(&self, i: u32) -> bool {
+        std::iter::successors(Some(i), |&i| {
+            Some(self.branches[i as usize].parent).filter(|&p| p != NONE)
+        })
+        .take(SHOWN_LEVELS + 1)
+        .any(|i| self.shown.contains(&self.branches[i as usize].fp))
     }
 
     /// The chunks branch `i`, `error` times too coarse, waits for: its
     /// children's, and further down what they would want once drawn (an eye
     /// that dropped from orbit), while their ranges are measured or near
-    /// enough to be. `seen`, `shown`: how branch `i` looks and the share of
-    /// the view it showed. Its children are all wanted as much as it is: they
+    /// enough to be. `seen`, `shown`: how branch `i` looks and whether the
+    /// view shows it. Its children are all wanted as much as it is: they
     /// take its place together or not at all. (By their own places, ground
     /// beside the eye whose children lie partly behind it stayed coarse until
     /// everything in view was fine.)
@@ -1014,7 +1045,7 @@ impl Planner {
         i: u32,
         error: f64,
         seen: Option<Seen>,
-        shown: f64,
+        shown: bool,
         v: &mut Visit,
     ) {
         let want = match seen {
@@ -1022,8 +1053,10 @@ impl Planner {
                 // Without a count, nothing says what is hidden.
                 let share = if self.shown.is_empty() {
                     0.0
+                } else if shown {
+                    s.covers
                 } else {
-                    (shown * s.nears).min(1.0).max(s.may_show)
+                    s.covers * s.uncovers
                 };
                 Want {
                     turn: Turn::InView,
@@ -1052,7 +1085,7 @@ impl Planner {
                 self.make_children(c);
                 v.scale.count(deeper, self.children_chunks(c));
                 if deeper > v.scale.value {
-                    self.request_children(c, deeper, seen, shown * 0.25, v);
+                    self.request_children(c, deeper, seen, shown, v);
                 }
             }
         }
@@ -1390,7 +1423,7 @@ pub struct VolumeJob {
     pub events: Vec<Event>,
     pub edits: Option<Arc<EditView>>,
     /// What the view shows of its footprints, when counted since.
-    pub shown: Option<Shares>,
+    pub shown: Option<Vec<Footprint>>,
 }
 
 /// A volume coming or going.
@@ -1497,8 +1530,8 @@ impl Worker {
                         for event in v.events {
                             p.planner.apply(event);
                         }
-                        if let Some(shares) = v.shown {
-                            p.planner.set_shown(shares);
+                        if let Some(shown) = v.shown {
+                            p.planner.set_shown(shown);
                         }
                         let plan = p.planner.plan(
                             &p.grid,
@@ -1767,6 +1800,10 @@ mod tests {
         drawn: FxHashMap<NodeKey, Kind>,
         /// A cave `(footprint of level 0, layers)`, seen at levels 0 and 1.
         cave: Option<(Footprint, (i32, i32))>,
+        /// Plans until the ranges of what was generated come back, and what
+        /// waits for them.
+        late: usize,
+        measuring: std::collections::VecDeque<Vec<NodeKey>>,
     }
 
     impl Sim {
@@ -1791,6 +1828,8 @@ mod tests {
                 resident: Default::default(),
                 drawn: FxHashMap::default(),
                 cave: None,
+                late: 0,
+                measuring: Default::default(),
             }
         }
 
@@ -1874,15 +1913,22 @@ mod tests {
             for (k, kind) in &self.drawn {
                 assert!(*kind != Kind::Mixed || self.resident.contains(k), "{k:?}");
             }
-            for &k in plan.requests.iter().take(self.pace) {
+            let pace = self.pace.min(plan.requests.len());
+            for &k in &plan.requests[..pace] {
                 self.resident.insert(k);
                 self.planner().apply(Event::Generated(k));
-                let measured = self.measure(k.footprint());
-                self.planner()
-                    .apply(Event::Measured(k.footprint(), measured));
+            }
+            self.measuring.push_back(plan.requests[..pace].to_vec());
+            while self.measuring.len() > self.late {
+                for group in self.measuring.pop_front().unwrap().chunk_by(same_footprint) {
+                    let fp = group[0].footprint();
+                    let measured = self.measure(fp);
+                    self.planner().apply(Event::Measured(fp, measured));
+                }
             }
             assert!(self.resident.len() <= self.budget);
-            let held = self.planner().held;
+            // (Those the tree lost go with the next plan.)
+            let held = self.planner().held + self.planner().orphans.len();
             assert_eq!(held, self.resident.len());
             plan
         }
@@ -2272,6 +2318,38 @@ mod tests {
         }
     }
 
+    /// How a computer keeps up with a flight: its plans a second, how many of
+    /// them until a count and until ranges come back from the GPU, and the
+    /// chunks it generates for each.
+    #[derive(Clone, Copy, Debug)]
+    struct Computer {
+        plans: f64,
+        counts_late: usize,
+        ranges_late: usize,
+        pace: usize,
+    }
+
+    impl Computer {
+        fn quick(pace: usize) -> Self {
+            Self {
+                plans: 60.0,
+                counts_late: 3,
+                ranges_late: 0,
+                pace,
+            }
+        }
+
+        /// As a laptop's is in a landing.
+        fn slow(pace: usize) -> Self {
+            Self {
+                plans: 30.0,
+                counts_late: 5,
+                ranges_late: 2,
+                pace,
+            }
+        }
+    }
+
     /// How many levels too coarse the view was drawn, on average over it,
     /// summed over a flight's seconds; and how long after its end some of it
     /// was drawn too coarse at all.
@@ -2335,12 +2413,11 @@ mod tests {
             }
         }
 
-        /// Fly `flight` at 60 plans a second and `pace` chunks each, the
-        /// planner told what the view shows (three plans late, as it comes
-        /// back from the GPU) if `counted`.
-        fn fly(flight: Flight, pace: usize, counted: bool) -> Coarse {
+        /// Fly `flight` on `computer`, the planner told what the view shows if
+        /// `counted`.
+        fn fly(flight: Flight, computer: Computer, counted: bool) -> Coarse {
             const RAYS: (i32, i32) = (48, 27);
-            const RATE: f64 = 1.0 / 60.0;
+            let rate = 1.0 / computer.plans;
             let half = std::f64::consts::FRAC_PI_8.tan();
             let mut sim = Self::new();
             let view = |[forward, ..]: [DVec3; 3]| View {
@@ -2349,22 +2426,23 @@ mod tests {
             };
             let (eye, axes) = sim.pose(flight, 0.0);
             sim.settle(eye, Some(view(axes)));
-            sim.pace = pace;
+            sim.pace = computer.pace;
+            sim.late = computer.ranges_late;
             let mut coming = std::collections::VecDeque::new();
             let mut coarse = Coarse {
                 levels: 0.0,
                 last: 0.0,
             };
             for n in 1.. {
-                let t = f64::from(n) * RATE;
+                let t = f64::from(n) * rate;
                 let (eye, axes) = sim.pose(flight, t);
-                let next = sim.pose(flight, t + RATE).0;
+                let next = sim.pose(flight, t + rate).0;
                 let velocity = match flight {
                     Flight::Jump => DVec3::ZERO,
-                    _ => (next - eye) / RATE,
+                    _ => (next - eye) / rate,
                 };
                 sim.step(eye, velocity, Some(view(axes)));
-                let mut shares: FxHashMap<Footprint, f32> = FxHashMap::default();
+                let mut shown: FxHashSet<Footprint> = FxHashSet::default();
                 let (mut bad, mut levels) = (0, 0.0);
                 for ray in 0..RAYS.0 * RAYS.1 {
                     let at = |i: i32, n: i32| (f64::from(i) + 0.5) / f64::from(n) * 2.0 - 1.0;
@@ -2375,14 +2453,14 @@ mod tests {
                         continue;
                     };
                     let fp = sim.drawn_over(c);
-                    *shares.entry(fp).or_default() += 1.0 / (RAYS.0 * RAYS.1) as f32;
+                    shown.insert(fp);
                     let cell = sim.grid.level_size(fp.level) / sim.planner().config.pixel_angle;
                     if fp.level > 0 {
                         bad += i32::from(cell / d > 1.5);
                         levels += (cell / d).log2().max(0.0);
                     }
                 }
-                coarse.levels += levels / f64::from(RAYS.0 * RAYS.1) * RATE;
+                coarse.levels += levels / f64::from(RAYS.0 * RAYS.1) * rate;
                 let after = t - flight.long();
                 if bad > 0 {
                     coarse.last = after.max(0.0);
@@ -2391,10 +2469,10 @@ mod tests {
                     break;
                 }
                 assert!(t < 20.0, "{flight:?} stays coarse");
-                coming.push_back(shares);
-                if counted && coming.len() > 3 {
-                    let shares = coming.pop_front().unwrap();
-                    sim.planner().set_shown(shares.into_iter().collect());
+                coming.push_back(shown);
+                if counted && coming.len() > computer.counts_late {
+                    let shown = coming.pop_front().unwrap();
+                    sim.planner().set_shown(shown.into_iter().collect());
                 }
             }
             coarse
@@ -2407,15 +2485,69 @@ mod tests {
     #[test]
     fn what_the_view_shows_is_generated_first() {
         for flight in [Flight::Jump, Flight::Turn] {
-            let [without, with] = [false, true].map(|counted| Sim::fly(flight, 100, counted));
+            let [without, with] =
+                [false, true].map(|counted| Sim::fly(flight, Computer::quick(100), counted));
             eprintln!("{flight:?}: {without:?}, counted {with:?}");
             assert!(with.levels < without.levels * 0.5, "{flight:?}");
             assert!(with.last < without.last * 0.5, "{flight:?}");
         }
     }
 
-    /// Every flight at a slow, a middling and a fast card's pace
-    /// (`--ignored --nocapture`).
+    /// So it does in a fall whose counts come back when the eye is half as
+    /// high as it was, however fast ground is generated: how much of the view
+    /// each footprint had says nothing by then (weighing by that, at 200
+    /// chunks a plan this came to 1.69 levels s, more than not knowing).
+    #[test]
+    fn an_old_count_does_not_spoil_a_fall() {
+        for pace in [100, 200] {
+            let [without, with] =
+                [false, true].map(|counted| Sim::fly(Flight::Drop, Computer::slow(pace), counted));
+            eprintln!("{pace}: {without:?}, counted {with:?}");
+            assert!(with.levels < without.levels * 0.85, "{pace}");
+        }
+    }
+
+    /// An eye that falls faster than it can stop is not taken to end up under
+    /// the ground; one that moves along it or up goes where it is heading.
+    #[test]
+    fn a_falling_eye_ends_up_over_the_ground() {
+        let mut sim = Sim::new();
+        for up in [50.0, 5_000.0, 130_000.0] {
+            let (x, y) = (
+                f64::from(sim.grid.cells()) * 0.47,
+                f64::from(sim.grid.cells()) * 0.53,
+            );
+            let eye = sim.at(0.0, 0.0, Sim::ground(x, y) * 0.1 + up);
+            sim.settle(eye, None);
+            let grid = sim.grid;
+            let down = -grid.up(eye);
+            let over = sim.planner().over_ground(&grid, eye).unwrap();
+            assert!(
+                (over - up).abs() < 0.1 * up + 3.2,
+                "{over} m over it, not {up}"
+            );
+            let fall = sim.planner().travel(&grid, eye, down * up * 4.0);
+            assert!(
+                (fall.dot(down) - over * 0.5).abs() < 1e-3 * up,
+                "falls {fall}"
+            );
+            for v in [
+                -down * up * 4.0,
+                down.any_orthonormal_vector() * 9e3,
+                down * up * 0.1,
+            ] {
+                let ahead = v * sim.planner().config.prefetch_seconds;
+                let travel = sim.planner().travel(&grid, eye, v);
+                assert!(
+                    (travel - ahead).length() < 1e-6 * up,
+                    "{travel} for {ahead}"
+                );
+            }
+        }
+    }
+
+    /// Every flight on a quick and a slow computer, at a slow, a middling
+    /// and a fast card's pace (`--ignored --nocapture`).
     #[test]
     #[ignore]
     fn coarse_view_of_every_flight() {
@@ -2428,11 +2560,13 @@ mod tests {
                 Flight::Jump,
             ] {
                 s.spawn(move || {
-                    for pace in [40, 100, 300] {
+                    let quick = [40, 100, 300].map(Computer::quick);
+                    let slow = [40, 100, 300].map(Computer::slow);
+                    for computer in quick.into_iter().chain(slow) {
                         let [without, with] =
-                            [false, true].map(|counted| Sim::fly(flight, pace, counted));
+                            [false, true].map(|counted| Sim::fly(flight, computer, counted));
                         eprintln!(
-                            "COARSE {flight:?}, {pace} chunks a plan: {:.3} levels s, gone after {:.2} s; counted {:.3}, {:.2} s",
+                            "COARSE {flight:?}, {computer:?}: {:.3} levels s, gone after {:.2} s; counted {:.3}, {:.2} s",
                             without.levels, without.last, with.levels, with.last
                         );
                     }

@@ -4122,7 +4122,7 @@ impl ChunkWorld {
                     edits: vol.edits_unsent.take(),
                     shown: shown.as_ref().map(|shares| {
                         let ours = shares.iter().filter(|(fp, _)| fp.volume == vol.index);
-                        ours.copied().collect()
+                        ours.map(|(fp, _)| *fp).collect()
                     }),
                 });
             }
