@@ -1491,9 +1491,10 @@ fn snowline(c: &LandformConstants, t0: i32) -> i32 {
 /// noise by 500 m over ~1.6 km, and the alpine rock band under it is 500 m.
 const SNOW_WET: i32 = 750_000;
 const SNOW_BAND: i32 = 500_000;
-/// How far (mm) a shore's sand climbs or falls short, and the depth silt
-/// covers the sea's floor from.
-const SHORE: i32 = 3_000;
+/// How much further up (mm) a shore's sand climbs or stops short, by patch
+/// (less than the shore lies above the sea: turf does not grow in salt
+/// water), and the depth silt covers the sea's floor from.
+const SHORE: i32 = 1_400;
 const SILT: i32 = -40_000;
 
 /// Strata altitude (mm): layers undulate +-8 m over ~100 m, so cuts
@@ -1545,8 +1546,9 @@ fn earthlike_material(
     // Patches of ~1.6 km and ~200 m.
     let broad = noise(p, 17, seed ^ 0x3C6E_F372);
     let patch = noise(p, 14, seed ^ 0x5F35_6495);
-    if top_height < c.levels[3].saturating_add(scale(patch, SHORE)) && slope < 5 && depth < dirt * 3
-    {
+    let shore = c.levels[3].saturating_add(scale(patch, SHORE));
+    let washed = top_height < shore;
+    if washed && slope < 5 && depth < dirt * 3 {
         // Shores and the sea's floor: sand and shingle, silt in the deep.
         return if patch > ONE / 3 {
             GRAVEL
@@ -1596,6 +1598,10 @@ fn earthlike_material(
     let mut exposed = outcrop + 2 * alpine - ONE + exposure(slope, ground_wet);
     if slope >= 2 {
         exposed += gully * (ONE / 256);
+    }
+    // The sea strips what is too steep for its sand down to the rock.
+    if washed {
+        exposed = exposed.max(1);
     }
     if steep || depth >= dirt * 3 || (exposed > 0 && depth < dirt) {
         // Dry lowlands stand on banded sandstone in some provinces.
