@@ -1974,7 +1974,8 @@ impl Planet {
         i: i32,
         j: i32,
     ) -> Vec<(i32, i32)> {
-        let mut changed = vec![(volume.top - volume.below, volume.top + volume.above)];
+        let volumes = self.volumes.iter();
+        let mut changed: Vec<(i32, i32)> = volumes.flat_map(|v| volume.layers(v)).collect();
         if !featured.is_empty() {
             changed.push((*first, first + featured.len() as i32));
         }
@@ -3196,6 +3197,41 @@ mod tests {
             let forest = Planet::new(PlanetRecipe { features, ..recipe }).unwrap();
             runs_are_the_solid_cells(forest, Matter::All);
         }
+    }
+
+    /// Only the layers a cliff or a cave may change are asked for
+    /// ([`VolumeColumn::layers`]), and the runs are the ground's all the same.
+    #[test]
+    fn solid_runs_ask_only_where_caves_and_cliffs_are() {
+        let planet = planet();
+        let part = planet.grid().cells() / 12;
+        let (mut caves, mut cliffs, mut all, mut asked) = (0, 0, 0, 0);
+        // Hills with caves under them, every third column of 180 x 120.
+        for (n, m) in (0..40).flat_map(|n| (0..60).map(move |m| (n, m))) {
+            let (face, i, j) = (0, 3 * part + 3 * m, 4 * part + 3 * n);
+            let c = planet.volume_column(face, i, j, 0);
+            if c.is_heightfield() {
+                continue;
+            }
+            caves += i32::from(!c.primitives.is_empty());
+            cliffs += i32::from(c.cliff.rise > 0);
+            all += c.below + c.above;
+            let layers = c.layers(planet.volumes.as_ref().unwrap());
+            asked += layers.map(|(from, to)| to - from).sum::<i32>();
+            let runs = planet.solid_runs(face, i, j);
+            for k in c.top - c.below - 3..c.top + c.above + 3 {
+                let in_run =
+                    |run: &(Option<i32>, i32)| run.0.is_none_or(|low| low <= k) && k < run.1;
+                let solid = planet.column_kind(&c, face, i, j, k, 0) == 1;
+                assert_eq!(runs.iter().any(in_run), solid, "{i} {j} {k}: {runs:?}");
+            }
+        }
+        println!("{caves} with caves, {cliffs} with cliffs: {asked} of {all} layers");
+        assert!(
+            caves > 1000 && cliffs > 50,
+            "{caves} caves, {cliffs} cliffs"
+        );
+        assert!(asked * 4 < all * 3, "{asked} of {all}");
     }
 
     /// A slab's column ends half a cell up, a stair's where it is asked, and
