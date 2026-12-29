@@ -60,7 +60,9 @@ pub mod volumes;
 
 pub use edits::{Brush, BrushOp, BrushShape};
 pub use grid::{Cell, Grid, Surface};
-pub use planet::{BrickCell, Matter, Planet, PlanetRecipe, RayHit, Seen, Standing, Walked};
+pub use planet::{
+    BrickCell, ColumnSolids, Matter, Planet, PlanetRecipe, RayHit, Seen, Standing, Walked,
+};
 pub use terrain::{GeneratorInfo, TerrainField, TerrainGenerator, TerrainProgram, TerrainSource};
 pub use volume::{VolumeTransform, Volumes, VoxelVolume};
 
