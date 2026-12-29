@@ -862,7 +862,12 @@ fn earthlike_material(p: vec3<i32>, surface: u32, top_height: i32, depth: i32, s
     let washed = terrain.levels.w > -2147483647 && top_height < terrain.levels.w + scale_q16(patch_noise, SHORE);
     if washed && slope < 5 && depth < dirt * 3 {
         // Shores and the sea's floor: sand and shingle, silt in the deep.
-        if patch_noise > NOISE_ONE / 3 { return M_GRAVEL; }
+        // Shingle ends in tongues and strewn cells.
+        if patch_noise > NOISE_ONE / 8 {
+            let tongues = noise(p, 11u, seed ^ 0x510E527Fu) / 3 + noise(p, 8u, seed ^ 0x9B05688Cu) / 5;
+            let strewn = (i32((h >> 8u) & 0xffu) - 128) * (NOISE_ONE / 1024);
+            if patch_noise + tongues + strewn > NOISE_ONE * 3 / 8 { return M_GRAVEL; }
+        }
         return select(M_CLAY, M_SAND, top_height > SILT);
     }
     let alluvium = surface == ALLUVIUM;

@@ -1549,8 +1549,16 @@ fn earthlike_material(
     let shore = c.levels[3].saturating_add(scale(patch, SHORE));
     let washed = top_height < shore;
     if washed && slope < 5 && depth < dirt * 3 {
-        // Shores and the sea's floor: sand and shingle, silt in the deep.
-        return if patch > ONE / 3 {
+        // Shores and the sea's floor: sand and shingle, silt in the deep. Shingle ends in
+        // tongues of ~25 m and ~3 m and in strewn cells: the patch alone would cut it out with
+        // one smooth line.
+        let shingle = patch > ONE / 8 && {
+            let tongues =
+                noise(p, 11, seed ^ 0x510E_527F) / 3 + noise(p, 8, seed ^ 0x9B05_688C) / 5;
+            let strewn = ((h >> 8 & 0xff) as i32 - 128) * (ONE / 1_024);
+            patch + tongues + strewn > ONE * 3 / 8
+        };
+        return if shingle {
             GRAVEL
         } else if top_height > SILT {
             SAND
