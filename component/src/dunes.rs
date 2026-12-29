@@ -16,7 +16,6 @@ use pulsar_world_registry::SystemContext;
 use crate::VoxelTerrainComponent;
 use crate::runtime::VoxelTerrainRuntime;
 use crate::world::terrain_transform;
-use engine_backend::scene::SceneWorldExt as _;
 use engine_backend::scene::level_streaming::sources::streaming_sources;
 
 /// How often the wind is asked for, s.
@@ -142,20 +141,6 @@ fn step(world: &mut World, terrain: Entity, storm: f64, seconds: f64) {
     }
 }
 
-/// The terrains on `object`, in one order on every machine.
-fn terrains(world: &World, object: Entity) -> impl Iterator<Item = Entity> + '_ {
-    let instances = attachments::instances(world, object).into_iter();
-    instances.filter(|instance| world.get::<VoxelTerrainComponent>(*instance).is_some())
-}
-
-/// `terrain` as every machine knows it: which one of its object it is, and the
-/// object's id. A level need not give a component an id of its own.
-fn name(world: &World, terrain: Entity) -> Option<(u8, &str)> {
-    let object = attachments::owner_of(world, terrain)?;
-    let nth = terrains(world, object).position(|other| other == terrain)?;
-    Some((nth.try_into().ok()?, world.stable_id_of(object)?))
-}
-
 /// How far the server's dunes came, for its players.
 pub fn news(world: &World, anew: bool, say: &mut dyn FnMut(u64, Vec<u8>)) {
     for (entity, blows) in world.query::<&Blows>() {
@@ -165,10 +150,12 @@ pub fn news(world: &World, anew: bool, say: &mut dyn FnMut(u64, Vec<u8>)) {
         let moved = terrain.dunes_moved.to_bits();
         let told = blows.told.swap(moved, Ordering::Relaxed);
         if (anew || told != moved)
-            && let Some((nth, object)) = name(world, entity)
+            && let Some(terrain) = attachments::shared_key(world, entity)
         {
-            let said = [&moved.to_le_bytes()[..], &[nth], object.as_bytes()].concat();
-            say(entity.bits(), said);
+            say(
+                entity.bits(),
+                [moved, terrain].map(u64::to_le_bytes).concat(),
+            );
         }
     }
 }
@@ -176,14 +163,14 @@ pub fn news(world: &World, anew: bool, say: &mut dyn FnMut(u64, Vec<u8>)) {
 /// How far the server says its dunes came, on a player's machine.
 pub fn hear(world: &mut World, _: u64, piece: &[u8]) -> Result<bool, String> {
     let read = || {
-        let (moved, name) = piece.split_first_chunk()?;
-        let (nth, object) = name.split_first()?;
+        let (moved, terrain) = piece.split_first_chunk()?;
         let moved = Some(f64::from_le_bytes(*moved)).filter(|moved| moved.is_finite())?;
-        Some((moved, usize::from(*nth), std::str::from_utf8(object).ok()?))
+        Some((moved, u64::from_le_bytes(terrain.try_into().ok()?)))
     };
-    let (moved, nth, object) = read().ok_or("this is not how far dunes came")?;
-    let object = world.entity_for(object);
-    let terrain = object.and_then(|object| terrains(world, object).nth(nth));
+    let (moved, key) = read().ok_or("this is not how far dunes came")?;
+    let mut all = world.query::<&VoxelTerrainComponent>().into_iter();
+    let terrain = all.find(|(it, _)| attachments::shared_key(world, *it) == Some(key));
+    let terrain = terrain.map(|(it, _)| it);
     let Some(mut ours) = terrain.and_then(|it| world.get_mut::<VoxelTerrainComponent>(it)) else {
         return Ok(false);
     };
