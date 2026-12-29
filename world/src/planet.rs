@@ -1953,6 +1953,29 @@ impl Planet {
             .ground_material(q, surface, top_height, depth, slope, cell.k)
             & material::ID
     }
+    /// The height (metres over the datum) and the material of the natural ground
+    /// at a point of the sphere, smoothed over `width` metres or over a cell of
+    /// the coarsest level: for a map of the planet. Where it is level it is made
+    /// of that; edits, features, caves and steep rock are not looked at, and
+    /// nothing is kept.
+    pub fn ground_on_map(&self, point: DVec3, width: f64) -> (f64, u32) {
+        let (cell, _) = self.grid.locate(point);
+        let finest = (width / self.grid.voxel_size()).max(1.0).log2() as u32;
+        let level = finest.min(self.grid.levels() - 1);
+        let column = crate::terrain::Column {
+            face: cell.face,
+            i: cell.i >> level,
+            j: cell.j >> level,
+            level,
+        };
+        let height = self.field.height(column);
+        let k = terrain::top_cells(&self.grid, height, 0) - 1;
+        let q = self.grid.volume_point(cell.face, cell.i, cell.j, k, 0);
+        let surface = self.field.surface(column, height) & 0xff;
+        let material = self.field.ground_material(q, surface, height, 0, 0, k);
+        let metres = f64::from(height) / f64::from(terrain::HEIGHT_ONE);
+        (metres, material & material::ID)
+    }
     /// The exact base-grid walk of a ray, clipped to the world's shell (or
     /// slab and edges on a plane): `visit` is given each cell in order and
     /// says what the ray meets there, or cannot tell (`None`, which stops the
