@@ -628,7 +628,7 @@ evaluation.
 
 ## Texture feedback
 
-Texture streaming (Pulsar-Native's `.agents/TEXTURE_STREAMING.md`) needs to know which mip
+Texture streaming (Pulsar-Native's `docs/public/docs/engine-dev/memory/texture-streaming.md`) needs to know which mip
 of each texture the frame reads. The terrain reads the materials' texture table
 itself (`scene_materials.wgsl`, not Helio's `sample_texture`), so a texture only
 the terrain shows would look unseen and never be made finer. The terrain notes
