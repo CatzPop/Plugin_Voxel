@@ -7257,11 +7257,12 @@ fn seen_surface(
 }
 
 /// An occlusion ray from surface point `p` (face `n`) toward `dir`, `width`
-/// wide, off the surface by the stream contract's offset (`surface_offset`).
+/// wide, off the surface by the stream contract's offset, which is the same
+/// however wide the ray (`surface_offset` of no width).
 fn leaving(eye: DVec3, p: DVec3, n: DVec3, dir: DVec3, width: f32) -> SceneRay {
     let off = f64::from(helio_frame_api::rays::stream::surface_offset(
         (p - eye).as_vec3().to_array(),
-        width,
+        0.0,
     ));
     let mut r = common::scene_ray(eye, p + n * off, dir, 1e30, 0.0);
     r.cone = SceneRay::cone(width, 0.0, helio_frame_api::rays::stream::MASK_ALL);
@@ -7926,7 +7927,7 @@ fn surface_rays_ask_for_the_pages_they_read() {
         .filter_map(|&(p, n)| {
             let off = f64::from(helio_frame_api::rays::stream::surface_offset(
                 (p - eye).as_vec3().to_array(),
-                width,
+                0.0,
             ));
             let at = p + n * off + sun * texel - eye;
             pages.read(at.as_vec3().to_array(), [0.0; 3], 0.5 * width)
@@ -8039,7 +8040,7 @@ fn sun_requests_header_prevents_page_boundary_aliasing() {
         .filter_map(|&(p, n)| {
             let off = f64::from(helio_frame_api::rays::stream::surface_offset(
                 (p - eye).as_vec3().to_array(),
-                width,
+                0.0,
             ));
             // Relative to `view.eye` (the eye `pages1` was framed for).
             let at = p + n * off + sun * texel - view.eye;
