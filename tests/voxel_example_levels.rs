@@ -354,6 +354,9 @@ fn the_worlds_level_is_earth_with_two_planets_added() {
         std::time::Duration::from_secs(300)
     ));
     let (level, _) = level("voxel_worlds");
+    // The sea too, though this test links no water plugin: it is kept for a
+    // build that has one.
+    assert_eq!((seas(&level), seas(&made)), (1, 1));
     let (level, made) = (planets(&level), planets(&made));
     assert_eq!(level.len(), 3);
     assert_eq!(level, made);
