@@ -3470,6 +3470,20 @@ fn forest(ground_m: f64) -> FeatureSet {
                 sink: 1,
                 ..Spawn::default()
             },
+            // Small rocks in the trees' own woods (their noise), under the
+            // crowns, on ground its slope decides.
+            Spawn {
+                name: "undergrowth".into(),
+                stamps: vec![2],
+                spacing: 6,
+                density: 0.3,
+                field_scale_m: 30.0,
+                field_threshold: -0.4,
+                grows_in: "trees".into(),
+                surfaces: vec![material::GRASS, material::DIRT],
+                far_material: material::LEAVES,
+                ..Spawn::default()
+            },
         ],
     }
 }
@@ -3653,23 +3667,13 @@ fn footprint_placements_are_the_cpus() {
     let Some(gpu) = gpu() else { return };
     let (planet, dir) = forest_planet();
     let (features, grid) = (planet.features(), planet.grid());
-    let top = |f: u8, i: i32, j: i32| {
-        helio_pass_voxel_planet::features::ground(
-            grid,
-            planet.field(),
-            f,
-            i,
-            j,
-            0,
-            planet.column_height(f, i, j, 0),
-        )
-    };
+    let heights = |f: u8, i: i32, j: i32, level: u32| planet.column_height(f, i, j, level);
     let mut cache = Default::default();
     let mut eval = helio_pass_voxel_planet::features::FeatureEval::new(
         features,
         grid,
         planet.field(),
-        &top,
+        &heights,
         &mut cache,
     );
     let mut by_level = [0usize; 10];
@@ -3700,7 +3704,8 @@ fn footprint_placements_are_the_cpus() {
                     let (gx, gy) = (g0[0] + n as i32 % side, g0[1] + n as i32 / side);
                     let at = 2 * (slot as usize * features.stride + offset + n);
                     let (x, y) = (words[at], words[at + 1]);
-                    let want = features.candidate(s, grid, planet.field(), &top, fp.face, gx, gy);
+                    let want =
+                        features.candidate(s, grid, planet.field(), &heights, fp.face, gx, gy);
                     let got = (x != 0).then(|| {
                         (
                             sp.stamps[((x >> 21) & 0x7f) as usize],

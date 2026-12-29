@@ -1473,15 +1473,22 @@ impl TerrainLayers {
                 soil,
                 seed as i32,
             ],
-            // Shores lie at the sea's level where there is one.
+            // Shores lie at the sea's level where there is one: a world of
+            // continents, be they of this stack or, with rivers, of the
+            // relief under it.
             levels: [
                 0,
                 continents,
                 0,
-                if continents == 0 {
-                    i32::MIN
-                } else {
+                if self.climate.ocean
+                    && self
+                        .layers
+                        .iter()
+                        .any(|l| l.enabled && l.kind == LayerKind::Continents)
+                {
                     units(2.0)
+                } else {
+                    i32::MIN
                 },
             ],
             shape: [display, 16, 0, i32::from(grid.is_plane())],
@@ -1928,6 +1935,39 @@ mod tests {
         assert!(many.compile(&grid, 7).is_err());
         many.rules = vec![MaterialRule::new("Cheese")];
         assert!(many.compile(&grid, 7).is_err());
+    }
+
+    /// Turf keeps out of the sea and off what its waves wash, on any slope,
+    /// and begins a few metres above it.
+    #[test]
+    fn no_turf_grows_in_the_sea() {
+        use crate::landform::ground_material;
+        let grid = Grid::new(1_000_000.0, 0.1).unwrap();
+        let mut earth = TerrainLayers::earth();
+        earth.climate = Climate::uniform(45.0, 1.0);
+        let (k, _) = earth.compile(&grid, 7).unwrap();
+        let maps = crate::planet_maps::MapView {
+            header: &k.maps,
+            tables: &[],
+            relief: None,
+        };
+        let turf = |height: i32, slope: i32, n: i32| {
+            let p = grid.domain_point(2, 1_000 + n * 977, 2_000 + n * 131, 0);
+            let m = ground_material(&k, maps, p, 0, height, 0, slope, height / 100) & material::ID;
+            [material::GRASS, material::DRY_GRASS].contains(&m)
+        };
+        for n in 0..500 {
+            for slope in 0..14 {
+                for height in [-60_000, -5_000, -1_500, -100, 0, 100, 500] {
+                    assert!(
+                        !turf(height, slope, n),
+                        "turf at {height} mm, slope {slope}"
+                    );
+                }
+            }
+        }
+        let above = (0..500).filter(|&n| turf(3_500, 0, n)).count();
+        assert!(above > 250, "{above} of 500 are turf at 3.5 m");
     }
 
     #[test]
