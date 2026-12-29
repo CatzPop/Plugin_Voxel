@@ -791,6 +791,42 @@ impl Planet {
             self.revision += 1;
         }
     }
+    /// How far the wind has carried the dunes, in 65536ths of a wave.
+    pub fn drift(&self) -> u32 {
+        (self.field.carry() & 0xffff) as u32
+    }
+    /// Lays the dunes where they are `drift` 65536ths of a wave downwind of
+    /// where the recipe has them. A world without dunes stays as it is.
+    pub fn set_drift(&mut self, drift: u32) {
+        let drift = drift & 0xffff;
+        if drift == self.drift() {
+            return;
+        }
+        if let Some(field) = self.field.carried(drift) {
+            self.field = field;
+            // Caves and the ground they are dug by stay (`TerrainField::still`).
+            self.heights = Default::default();
+            self.placements = Default::default();
+            self.volume_columns = Default::default();
+            self.clear = Default::default();
+            self.revision += 1;
+        }
+    }
+    /// Lays the dunes where they are `metres` downwind of where the recipe
+    /// has them ([`Self::set_drift`]).
+    pub fn set_dunes_moved(&mut self, metres: f64) {
+        let wave = self.field.dune_wave();
+        if wave > 0.0 && metres.is_finite() {
+            self.set_drift(((metres / wave).rem_euclid(1.0) * 65_536.0) as u32);
+        }
+    }
+    /// Its dunes, as they lie now.
+    pub fn dunes(&self) -> crate::dunes::DuneGround {
+        crate::dunes::DuneGround {
+            grid: self.grid,
+            field: self.field.clone(),
+        }
+    }
     pub fn recipe(&self) -> &PlanetRecipe {
         &self.recipe
     }
@@ -1194,9 +1230,8 @@ impl Planet {
         for (s, g) in v.sites(face, ri, rj).iter().zip(&mut ground) {
             if s.used {
                 let (i, j) = (s.x >> level, s.y >> level);
-                let height = self.column_height(face, i, j, level);
-                let surface = self.field.surface(Column { face, i, j, level }, height) & 0xff;
-                *g = (height, self.field.cave_gate(surface, height));
+                let (height, surface) = self.field.still(Column { face, i, j, level });
+                *g = (height, self.field.cave_gate(surface & 0xff, height));
             }
         }
         let network = Arc::new(v.network(face, ri, rj, &ground));

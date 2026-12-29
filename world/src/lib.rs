@@ -30,6 +30,7 @@
 //! * [`body`] — free-form bodies: asteroids and broken-off pieces, a box of
 //!   voxels with no ground under it and no up.
 pub mod body;
+pub mod dunes;
 pub mod edit_store;
 pub mod edit_yield;
 pub mod edits;

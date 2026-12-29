@@ -66,7 +66,7 @@ drawn, its settings and its editor UI. The engine and Helio do not know it by na
 | [`docs/voxel-system.md`](docs/voxel-system.md) | Voxel worlds in a level: the component, edits and saving, the tools, scripting, the example worlds. Start here |
 | [`feature/README.md`](feature/README.md) | The world and its renderer: data model, invariants, settings, measuring, tests, load-in times |
 | [`feature/docs/chunk-octree.md`](feature/docs/chunk-octree.md) | How chunks are generated, kept, drawn and traced; [`smooth.md`](feature/docs/smooth.md): smooth ground |
-| [`world/docs/`](world/docs/) | How the ground is made: [columns](world/docs/two-rate-field.md), [caves and cliffs](world/docs/volumes.md), [climate](world/docs/planet-maps.md), [rivers](world/docs/relief.md), [features](world/docs/features.md); [bodies](world/docs/bodies.md), [falling pieces](world/docs/falling.md), [collisions](world/docs/collisions.md) |
+| [`world/docs/`](world/docs/) | How the ground is made: [columns](world/docs/two-rate-field.md), [caves and cliffs](world/docs/volumes.md), [climate](world/docs/planet-maps.md), [rivers](world/docs/relief.md), [dunes](world/docs/dunes.md), [features](world/docs/features.md); [bodies](world/docs/bodies.md), [falling pieces](world/docs/falling.md), [collisions](world/docs/collisions.md) |
 
 ## Digging in a multiplayer game
 
