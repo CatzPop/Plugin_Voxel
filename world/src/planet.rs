@@ -2124,7 +2124,8 @@ impl Planet {
     /// at a point of the sphere, smoothed over `width` metres or over a cell of
     /// the coarsest level: for a map of the planet. Where it is level it is made
     /// of that; edits, features, caves and steep rock are not looked at, and
-    /// nothing is kept.
+    /// nothing is kept. Its valleys are where the ground close by has them
+    /// ([`TerrainField::on_map`]).
     pub fn ground_on_map(&self, point: DVec3, width: f64) -> (f64, u32) {
         let (cell, _) = self.grid.locate(point);
         let finest = (width / self.grid.voxel_size()).max(1.0).log2() as u32;
@@ -2135,10 +2136,10 @@ impl Planet {
             j: cell.j >> level,
             level,
         };
-        let height = self.field.height(column);
+        let (height, surface) = self.field.on_map(column);
         let k = terrain::top_cells(&self.grid, height, 0) - 1;
         let q = self.grid.volume_point(cell.face, cell.i, cell.j, k, 0);
-        let surface = self.field.surface(column, height) & 0xff;
+        let surface = surface & 0xff;
         let material = self.field.ground_material(q, surface, height, 0, 0, k);
         let metres = f64::from(height) / f64::from(terrain::HEIGHT_ONE);
         (metres, material & material::ID)
@@ -3139,6 +3140,33 @@ mod tests {
 
     fn planet() -> Planet {
         Planet::new(PlanetRecipe::default()).unwrap()
+    }
+
+    /// A map of points far apart has the valleys of the ground close by: over two
+    /// mountain ranges of an Earth it is off by what lies between its points on
+    /// slopes of a twentieth, the gullies, and no more.
+    #[test]
+    fn a_wide_map_has_the_ground_of_a_near_one() {
+        let planet = planet();
+        for middle in [DVec3::new(0.3, 0.5, 0.8), DVec3::new(-0.6, 0.35, 0.1)] {
+            let middle = middle.normalize();
+            let across = middle.any_orthonormal_vector();
+            let along = middle.cross(across);
+            for width in [64.0, 250.0] {
+                let (mut off, mut uneven) = (0.0, 0.0);
+                for n in 0..256 {
+                    let at = [n % 16, n / 16].map(|n| 500.0 * f64::from(n));
+                    let place = (across * at[0] + along * at[1]) / planet.grid().radius();
+                    let height = |width| planet.ground_on_map(middle + place, width).0;
+                    let near = height(0.1);
+                    off += (height(width) - near).powi(2) / 256.0;
+                    uneven += (height(16_000.0) - near).powi(2) / 256.0;
+                }
+                let (off, uneven) = (f64::sqrt(off), f64::sqrt(uneven));
+                assert!(off < width / 20.0, "{off} m at {width} m");
+                assert!(uneven > 2.0 * off, "{uneven} m: no hills there to miss");
+            }
+        }
     }
 
     /// A column's runs are its solid cells, whatever made them: the natural

@@ -307,6 +307,13 @@ pub trait TerrainField: Send + Sync + 'static {
     /// A field may share work between neighbouring columns of a level
     /// (the two-rate field's nodes): it is a column's, not a point's.
     fn height(&self, column: Column) -> i32;
+    /// The height and the surface word of `column` for a map of the land, near
+    /// to what the ground there is close by: a coarse column's own height may
+    /// be tens of metres off, for the valleys it has no room for.
+    fn on_map(&self, column: Column) -> (i32, u32) {
+        let height = self.height(column);
+        (height, self.surface(column, height))
+    }
     /// Whether [`Self::height`] of `column` answers at once. False where the
     /// field first has to make something that takes a frame or more (the
     /// tile of worn ground a column lies on, [`crate::relief`]): who must not

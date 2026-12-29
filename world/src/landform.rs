@@ -2060,6 +2060,15 @@ impl TerrainField for LandformField {
         )
         .0
     }
+    fn on_map(&self, column: Column) -> (i32, u32) {
+        let mut header = self.constants.maps;
+        header[0][2] += crate::relief::MAP_FINER;
+        let maps = MapView {
+            header: &header,
+            ..self.map_view()
+        };
+        column_parts(&self.constants, Some(maps), &self.plan, &self.grid, column)
+    }
     fn is_made(&self, column: Column) -> bool {
         self.relief.as_ref().is_none_or(|relief| {
             let p = self
