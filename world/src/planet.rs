@@ -741,6 +741,12 @@ impl Clone for Planet {
     }
 }
 
+/// Metres from point to point up to which a map of the land is of the ground
+/// that one stands on. Further apart they are a map of the planet, where each
+/// stands for the land around it: that is what the tiles of its own level hold,
+/// and finer ones would be made by the hundred for it.
+const NEAR_MAP: f64 = 1000.0;
+
 impl Planet {
     pub fn new(mut recipe: PlanetRecipe) -> Result<Self, String> {
         // Name the registered generator version (0 accepts it), so saved
@@ -2124,8 +2130,8 @@ impl Planet {
     /// at a point of the sphere, smoothed over `width` metres or over a cell of
     /// the coarsest level: for a map of the planet. Where it is level it is made
     /// of that; edits, features, caves and steep rock are not looked at, and
-    /// nothing is kept. Its valleys are where the ground close by has them
-    /// ([`TerrainField::on_map`]).
+    /// nothing is kept. Up to [`NEAR_MAP`] metres its valleys are where the ground
+    /// close by has them ([`TerrainField::on_map`]).
     pub fn ground_on_map(&self, point: DVec3, width: f64) -> (f64, u32) {
         let (cell, _) = self.grid.locate(point);
         let finest = (width / self.grid.voxel_size()).max(1.0).log2() as u32;
@@ -2136,7 +2142,12 @@ impl Planet {
             j: cell.j >> level,
             level,
         };
-        let (height, surface) = self.field.on_map(column);
+        let (height, surface) = if width <= NEAR_MAP {
+            self.field.on_map(column)
+        } else {
+            let height = self.field.height(column);
+            (height, self.field.surface(column, height))
+        };
         let k = terrain::top_cells(&self.grid, height, 0) - 1;
         let q = self.grid.volume_point(cell.face, cell.i, cell.j, k, 0);
         let surface = surface & 0xff;
