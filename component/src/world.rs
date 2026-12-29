@@ -21,7 +21,7 @@
 
 use std::sync::Arc;
 
-use glam::{DQuat, DVec3};
+use glam::DVec3;
 use helio_voxel_data::{VoxelBrushEdit, VoxelBrushOp, VoxelBrushShape, VoxelEditJournal};
 use helio_voxel_world::eye::{EyeAnswer, Made};
 use helio_voxel_world::queries::{Answer, Query, Ticket};
@@ -33,6 +33,9 @@ use helio_voxel_world::{
     grid::{Shape, Surface},
     terrain,
 };
+use pulsar_scene_model::Transform;
+use pulsar_scene_model::frames::world_pose_of;
+use pulsar_scene_model::hierarchy_transform::world_matrix_of;
 use pulsar_scenedb::{Entity, World};
 use pulsar_solids::Ray;
 
@@ -196,32 +199,33 @@ impl WorldSource {
 }
 
 /// The world-space rigid transform and positive uniform scale of a terrain
-/// instance's owner.
+/// instance's owner: exactly where what stands on it is, on a frame that spins
+/// too.
 pub fn owner_transform(world: &World, entity: Entity) -> Result<(VolumeTransform, f64), String> {
     let owner = pulsar_scene_model::attachments::owner_of(world, entity).unwrap_or(entity);
-    let transform = pulsar_scene_model::hierarchy_transform::world_transform_of(world, owner)
-        .unwrap_or_default();
-    if transform.position.iter().any(|v| !v.is_finite())
-        || transform.rotation.iter().any(|v| !v.is_finite())
-    {
-        return Err("voxel worlds require a finite position and rotation".into());
+    if world.get::<Transform>(owner).is_none() {
+        return Ok((VolumeTransform::IDENTITY, 1.0));
     }
-    let [sx, sy, sz] = transform.scale.map(f64::from);
+    // What is flat, or shrunk to nothing, has a pose and a scale of its own, but
+    // no ground. Beside its sides, as a turn leaves a little of a volume of 0.
+    let volume = world_matrix_of(world, owner).map_or(0.0, |there| {
+        let sides = there.x_axis.length() * there.y_axis.length() * there.z_axis.length();
+        there.determinant().abs() / sides
+    });
+    if volume.is_nan() || volume < 1.0e-6 {
+        return Err("voxel worlds require a scale that is not zero".into());
+    }
+    let there = world_pose_of(world, owner)
+        .filter(|there| there.pose.position.is_finite() && there.pose.rotation.is_finite())
+        .ok_or("voxel worlds require a finite position and rotation")?;
+    // As `f32`, which it is written in: a world is built for its scale, and
+    // that of a parent that turns differs in the last bits every tick.
+    let [sx, sy, sz] = there.scale.as_vec3().to_array().map(f64::from);
     if !sx.is_finite() || sx <= 0.0 || (sx - sy).abs() > 1.0e-5 || (sx - sz).abs() > 1.0e-5 {
         return Err("voxel worlds require a positive uniform scale".into());
     }
-    let pos = transform.position;
-    let rot = transform.rotation;
-    let volume_transform = VolumeTransform::new(
-        DVec3::new(f64::from(pos[0]), f64::from(pos[1]), f64::from(pos[2])),
-        DQuat::from_euler(
-            glam::EulerRot::YXZ,
-            f64::from(rot[1]).to_radians(),
-            f64::from(rot[0]).to_radians(),
-            f64::from(rot[2]).to_radians(),
-        ),
-    );
-    Ok((volume_transform, sx))
+    let transform = VolumeTransform::new(there.pose.position, there.pose.rotation);
+    Ok((transform, sx))
 }
 
 /// The world-space rigid transform of `entity`'s voxel terrain.

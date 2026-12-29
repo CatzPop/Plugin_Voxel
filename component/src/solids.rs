@@ -23,7 +23,7 @@ use helio_voxel_world::{
     Cell, ColumnSolids, Grid, Matter, Planet, RayHit, Standing, VolumeTransform,
 };
 use pulsar_scenedb::{Entity, World};
-use pulsar_solids::round::{Ball, RoundArea};
+use pulsar_solids::round::{Ball, RoundArea, Top};
 use pulsar_solids::{
     Block, BlockId, ChangeLog, ColumnArea, Footing, Met, Owner, PlacedSource, Placement, Ray,
     Region, SolidColumns, SolidSource, Surface, UNNAMED,
@@ -309,6 +309,22 @@ impl SolidSource for TerrainSolids {
     fn round_columns(&self, area: &RoundArea, out: &mut SolidColumns) -> bool {
         let shown = self.state().shown.clone();
         shown.is_some_and(|(planet, _)| fill_round(&planet, area, Matter::Ground, out))
+    }
+
+    fn round_map(&self, area: &RoundArea, tops: &mut Vec<Option<Top>>) -> bool {
+        let Some((planet, _)) = self.state().shown.clone() else {
+            return false;
+        };
+        let radius = planet.grid().radius();
+        tops.clear();
+        tops.extend(area.centres().map(|(_, there)| {
+            let (height, material) = planet.ground_on_map(there.up() * radius, area.cell * radius);
+            Some(Top {
+                height: radius + height,
+                surface: surface_of(material),
+            })
+        }));
+        true
     }
 
     fn round_footing(&self, area: &RoundArea, out: &mut SolidColumns) -> Footing {
@@ -737,6 +753,50 @@ mod tests {
                 assert!(at.iter().all(|at| (at - 0.5).abs() < 1.0e-3), "{at:?}");
             }
         }
+    }
+
+    /// Up close the map is the ground, and from far away it is about as high.
+    #[test]
+    fn the_map_of_a_planet_shows_its_ground() {
+        let planet = Arc::new(planet());
+        let solids = TerrainSolids::default();
+        let near = RoundArea {
+            face: 4,
+            min: [planet.grid().angle(5000.0); 2],
+            cell: planet.grid().delta(),
+            size: [64; 2],
+        };
+        let mut map = Vec::new();
+        assert!(!solids.round_map(&near, &mut map), "not known yet");
+        let place = VolumeTransform::from_position(DVec3::new(1.0e7, 0.0, 0.0));
+        solids.show(&planet, place, None);
+        let mean = |area: &RoundArea, map: &mut Vec<Option<Top>>| {
+            assert!(solids.round_map(area, map));
+            assert_eq!(map.len(), area.len());
+            let heights = map.iter().map(|top| top.unwrap().height);
+            heights.sum::<f64>() / area.len() as f64
+        };
+        let height = mean(&near, &mut map);
+        let mut columns = SolidColumns::default();
+        assert!(solids.round_columns(&near, &mut columns));
+        let (mut index, mut off) = (0, 0);
+        columns.solid(near.len(), |solid| {
+            let (top, map) = (solid.last().unwrap(), map[index].unwrap());
+            // A cave may open there, or a cliff hang over.
+            let same = (top.top - map.height).abs() <= 2.0 * planet.grid().voxel_size();
+            off += usize::from(!same);
+            // A column says what is under the turf.
+            assert_eq!((top.surface, map.surface), ("stone", "grass"));
+            index += 1;
+        });
+        assert!(off * 10 < near.len(), "{off} of {}", near.len());
+        let far = RoundArea {
+            cell: near.cell * 64.0,
+            size: [1; 2],
+            ..near
+        };
+        let away = (mean(&far, &mut map) - height).abs();
+        assert!(away < 0.1 * 64.0 * planet.grid().voxel_size(), "{away} m");
     }
 
     /// What stands on the ground is footing, and not the ground's own.
