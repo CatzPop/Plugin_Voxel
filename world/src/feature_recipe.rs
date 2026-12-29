@@ -503,6 +503,8 @@ impl FeatureRecipe {
                     field_scale_m: 300.0,
                     field_threshold: -0.4,
                     surfaces: vec![SAND],
+                    // Dry land's: not the sea's floor, nor where waves wash.
+                    min_height_m: 1.5,
                     max_relief_m: 1.0,
                     ..SpawnRecipe::default()
                 },
