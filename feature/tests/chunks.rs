@@ -133,6 +133,8 @@ struct World {
     /// The projection jittered each frame as Helio's (`r1_r2_jitter`): the
     /// next frame's place in the jitter's sequence.
     jitter: Option<u64>,
+    /// How fast the eye moves (m/s), as the pass tells the planner.
+    velocity: DVec3,
     /// The last frame's view-projection and jitter (NDC).
     last: Option<(Mat4, glam::Vec2)>,
     /// Milliseconds the last frame took: its update, its draw recorded, its
@@ -158,6 +160,7 @@ impl World {
             scene_depth: None,
             sun_occlusion: false,
             jitter: None,
+            velocity: DVec3::ZERO,
             last: None,
             spent: [0.0; 4],
         }
@@ -230,7 +233,7 @@ impl World {
         let stats = self.chunks.update(
             &mut recorder,
             view.eye,
-            DVec3::ZERO,
+            self.velocity,
             Some(cone),
             self.frame,
             config,
@@ -4681,7 +4684,10 @@ fn ground_probes_meet_the_drawn_surface() {
 /// or fallen between two boxes' tops to the Moon's far side, once crossed
 /// the ground untraced and ended on Solid nodes; rays nearly parallel to
 /// any side two chunks share went on under the ground between their
-/// frames. Once residency settles, no primary ray ends on a Solid
+/// frames. A ray come in by the top of a chunk's layers a rounding before a
+/// side of the empty space there once landed back over them, out of the
+/// chunk (one pixel, at the 123rd place of the jitter). Once residency
+/// settles, no primary ray ends on a Solid
 /// node, and every drawn hit is a solid cell entered from air as
 /// the cut draws it (at the level of the chunk the ray came from), but
 /// along an edge with air, where frames meet to a 64th of a cell.
@@ -4744,7 +4750,10 @@ fn moon_pole_rays_end_on_chunks() {
         );
     }
     let mut ends = 0;
-    for _ in 0..30 {
+    for frame in 0..31 {
+        if frame == 30 {
+            world.jitter = Some(123);
+        }
         world.frame_with(&gpu, &planet, &view, &config);
         let counts = world.chunks.take_counts();
         ends += counts.rock_ends;
@@ -4851,8 +4860,8 @@ fn moon_pole_rays_end_on_chunks() {
         );
     }
     eprintln!(
-        "settled in {} frames; {ends} rays ended on rock over 30 frames; {} of {} hits wrong",
-        world.frame - started - 30,
+        "settled in {} frames; {ends} rays ended on rock over 31 frames; {} of {} hits wrong",
+        world.frame - started - 31,
         wrong.len(),
         (w / 2) * (h / 2)
     );
@@ -8284,6 +8293,7 @@ fn load_in_from_a_new_world() {
         scene_depth: None,
         sun_occlusion: false,
         jitter: None,
+        velocity: DVec3::ZERO,
         last: None,
         spent: [0.0; 4],
     };
@@ -8347,9 +8357,11 @@ fn load_in_from_a_new_world() {
 /// ground up to 130 km in two seconds, over by 300 km in two, down to the
 /// ground in three, by the clock (what a frame costs is part of it). Prints,
 /// for each quarter second, the longest frame and its parts, how old the plan
-/// was and the share of the nodes in view that were coarser than wanted; and
-/// when the last of them went after the landing. A measurement: `--ignored
-/// --nocapture coarse_ground`.
+/// was and the share of the nodes in view that were coarser than wanted; when
+/// the last of them went after the landing; and, over the flight, how many
+/// levels too coarse what the view shows was (its hits read back ten times a
+/// second, off the clock). A measurement: `--ignored --nocapture
+/// coarse_ground`.
 #[test]
 #[ignore]
 fn coarse_ground_after_a_fast_flight() {
@@ -8405,6 +8417,7 @@ fn coarse_ground_after_a_fast_flight() {
         scene_depth: None,
         sun_occlusion: false,
         jitter: None,
+        velocity: DVec3::ZERO,
         last: None,
         spent: [0.0; 4],
     };
@@ -8415,12 +8428,16 @@ fn coarse_ground_after_a_fast_flight() {
         assert!(started.elapsed().as_secs() < 300, "the view did not settle");
     }
     world.chunks.take_timings();
-    let (began, mut slot) = (std::time::Instant::now(), 0);
+    let (mut began, mut slot) = (std::time::Instant::now(), 0);
+    let pixel = 2.0 * f64::from((FOV_Y * 0.5).tan()) / f64::from(size[1]);
+    // Levels too coarse, summed over the seconds, the last time some of the
+    // view was half a level so, and when that was last read.
+    let (mut levels, mut last_coarse, mut read) = (0.0, 0.0f64, 0.0);
     let (mut frames, mut longest, mut parts, mut coarse, mut age) =
         (0u32, 0.0f64, [0.0; 6], 0.0f64, 0);
     let (mut spent, mut grew) = ([0.0; 4], 0.0);
     let mut fine_since = None;
-    let (mut last, mut seen_coarse) = (0.0, 0.0);
+    let (mut last, mut eye, mut seen_coarse) = (0.0, at(0.0).eye, 0.0);
     loop {
         let t = began.elapsed().as_secs_f64();
         // As `ChunkPass` paces it on a 60 Hz display.
@@ -8429,9 +8446,30 @@ fn coarse_ground_after_a_fast_flight() {
             generate_ms: config.generate_ms.map(|ms| ms * share),
             ..config
         };
-        let stats = world.frame_with(gpu, &planet, &at(t), &config);
-        (last, seen_coarse) = (t, stats.coarse_share);
+        let view = at(t);
+        world.velocity = (view.eye - eye) / (t - last).max(1e-3);
+        let stats = world.frame_with(gpu, &planet, &view, &config);
+        (last, eye, seen_coarse) = (t, view.eye, stats.coarse_share);
         let took = (began.elapsed().as_secs_f64() - t) * 1e3;
+        if t - read >= 0.1 {
+            let off = std::time::Instant::now();
+            let hits = world.chunks.read_hits();
+            let over: Vec<f64> = hits
+                .iter()
+                .flatten()
+                .filter(|h| h.level > 0)
+                .map(|h| planet.grid().level_size(h.level) / (h.distance * pixel))
+                .filter(|px| *px > 1.0)
+                .collect();
+            let over_levels: f64 = over.iter().map(|px| px.log2()).sum();
+            levels += over_levels / hits.len() as f64 * (t - read);
+            // (A thousandth of the view: the odd grazing cell is no block.)
+            if over.iter().filter(|px| **px > 1.5).count() * 1000 > hits.len() {
+                last_coarse = t;
+            }
+            read = t;
+            began += off.elapsed();
+        }
         if took > longest {
             (longest, parts) = (took, stats.cpu_ms);
             (spent, grew) = (world.spent, stats.grow_ms);
@@ -8447,7 +8485,7 @@ fn coarse_ground_after_a_fast_flight() {
         if (t * 4.0) as u32 > slot {
             let cpu = parts.map(|v| (v * 10.0).round() / 10.0);
             eprintln!(
-                "COARSE {:5.2} s: {frames:3} frames, longest {longest:6.1} ms (CPU parts {cpu:?}), plan {age} frames old, {:5.1}% coarse, {} waiting; largest cell {:.1} px at level {}, wanted {:.2} times as large",
+                "COARSE {:5.2} s: {frames:3} frames, longest {longest:6.1} ms (CPU parts {cpu:?}), plan {age} frames old, {:5.1}% coarse, {} waiting; largest cell {:.1} px at level {}, wanted {:.2} times as large; {levels:.3} levels s so far",
                 f64::from(slot) / 4.0,
                 100.0 * coarse,
                 stats.requests,
@@ -8479,7 +8517,53 @@ fn coarse_ground_after_a_fast_flight() {
             break;
         }
     }
-    eprintln!("COARSE as fine as wanted {fine_since:.2?} s after the landing");
+    eprintln!(
+        "COARSE as fine as wanted {fine_since:.2?} s after the landing; the view {levels:.3} levels s too coarse, until {:.2} s after it",
+        last_coarse - 7.0
+    );
+}
+
+/// While ground is wanted, what the view shows is counted and comes back
+/// (`chunks::shown`): the footprints of the frame's hits, over the share of the
+/// view the hits cover. At rest nothing is counted.
+#[test]
+fn what_the_view_shows_is_counted_while_ground_is_wanted() {
+    let Some(gpu) = gpu() else { return };
+    let planet = Planet::new(PlanetRecipe::default()).unwrap();
+    let view = ground_view(&planet, land(&planet, 4, 0.37, 0.61), [640, 360]);
+    let mut world = World::new(gpu, &planet);
+    world.settle(gpu, &planet, &view);
+    // What the last frames with ground wanted counted comes back.
+    for _ in 0..8 {
+        world.frame(gpu, &planet, &view, None);
+    }
+    for _ in 0..8 {
+        let stats = world.frame(gpu, &planet, &view, None);
+        assert_eq!(stats.shown, None, "counted at rest");
+    }
+
+    let turned = View::new(view.eye, -view.forward, view.size);
+    let mut counts = Vec::new();
+    while counts.is_empty() || !world.chunks.settled() {
+        let stats = world.frame(gpu, &planet, &turned, None);
+        counts.extend(stats.shown);
+        assert!(world.frame < 4000, "nothing was counted: {stats:?}");
+    }
+    let hits = world.chunks.read_hits();
+    let hit = hits.iter().flatten().count() as f32 / hits.len() as f32;
+    let chunks: std::collections::HashSet<_> = hits
+        .iter()
+        .flatten()
+        .map(|h| (h.level, [h.cell.i, h.cell.j].map(|c| c.div_euclid(64))))
+        .collect();
+    let (footprints, share) = *counts.last().unwrap();
+    eprintln!(
+        "{} counts; the last: {footprints} footprints over {share:.3} of the view; {} over {hit:.3} hit",
+        counts.len(),
+        chunks.len()
+    );
+    assert!((share - hit).abs() < 0.03, "{share} of the view, {hit} hit");
+    assert!(footprints > 10 && footprints <= chunks.len() * 3 / 2);
 }
 
 /// A planner whose thread ends (a panic in it) is started again: the world
