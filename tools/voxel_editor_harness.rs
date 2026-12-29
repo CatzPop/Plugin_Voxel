@@ -560,13 +560,18 @@ impl Harness {
     }
 
     /// Feet or two wheels go `far` metres over the ground, the way the camera
-    /// looks. How many treads that is.
-    fn tread(&self, wheel: bool, far: f64, aside: f64, ahead: f64) -> usize {
+    /// looks, at their own speed while the level plays, else at once. How many
+    /// treads that is.
+    fn tread(&mut self, wheel: bool, far: f64, aside: f64, ahead: f64) -> usize {
+        use pulsar_scene_model::world_ext::SceneWorldExt;
         use pulsar_treads::{Kind, Tread};
         let camera = self.camera();
         let eye = glam::DVec3::from_array(camera.position);
-        let world = &mut self.scene.write().world;
-        let who = world.spawn();
+        let mut scene = self.scene.write();
+        let world = &mut scene.world;
+        let who = world
+            .spawn_object(pulsar_scene_model::SpawnObject::new("treads"))
+            .expect("a level");
         let sources = pulsar_solids::sources(world);
         let up = sources
             .iter()
@@ -595,6 +600,7 @@ impl Harness {
             met.map(|distance| down.at(distance))
         };
         let (step, wide) = if wheel { (0.1, 0.75) } else { (0.36, 0.11) };
+        let speed = if wheel { 5.0 } else { 1.4 };
         let mut treads = Vec::new();
         for n in 0..(far / step) as usize {
             for side in [-1.0, 1.0] {
@@ -609,20 +615,49 @@ impl Harness {
                     part: u16::from(side > 0.0),
                     kind: if wheel { Kind::Wheel } else { Kind::Foot },
                     at,
-                    went: if wheel && n > 0 { along * step } else { glam::DVec3::ZERO }.as_vec3(),
+                    went: if wheel && n > 0 {
+                        along * step
+                    } else {
+                        glam::DVec3::ZERO
+                    }
+                    .as_vec3(),
                     up: up.as_vec3(),
                     forward: along.as_vec3(),
                     size: if wheel { [0.25, 0.22] } else { [0.29, 0.11] },
                     load: if wheel { 3500.0 } else { 785.0 },
                     slides: glam::Vec3::ZERO,
-                    speed: 1.4,
+                    speed: speed as f32,
                     lands: false,
                 });
             }
         }
         let count = treads.len();
-        drop(sources);
-        pulsar_treads::press(world, treads);
+        drop((sources, scene));
+        let a_frame = match &self.play {
+            Some(_) => speed * f64::from(self.play_step),
+            None => f64::INFINITY,
+        };
+        let (mut gone, mut treads) = (a_frame, treads.into_iter().peekable());
+        let start = treads.peek().map(|tread| tread.at);
+        while let Some(start) = start.filter(|_| treads.peek().is_some()) {
+            let mut now = Vec::new();
+            while let Some(tread) = treads.next_if(|t| (t.at - start).dot(along) < gone) {
+                now.push(tread);
+            }
+            gone += a_frame;
+            let mut scene = self.scene.write();
+            let world = &mut scene.world;
+            if let Some(last) = now.last() {
+                let pose = pulsar_scene_model::TransformValue {
+                    position: (last.at + up * 0.9).into(),
+                    ..Default::default()
+                };
+                pulsar_scene_model::hierarchy_transform::set_world_transform(world, who, pose);
+            }
+            pulsar_treads::press(world, now);
+            drop(scene);
+            self.frame();
+        }
         count
     }
 
@@ -1043,7 +1078,7 @@ fn main() {
             "tread" => {
                 let wheel = parts.get(1) == Some(&"wheel");
                 let treads = h.tread(wheel, number(2, 5.0), number(3, 0.0), number(4, 1.0));
-                h.frame();
+                h.capture(&format!("tread_{n}"));
                 println!("HARNESS {treads} treads");
             }
             "hold" => {
