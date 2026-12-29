@@ -414,3 +414,44 @@ fn the_ground_of_a_spinning_planet_stays_under_a_house() {
         assert_eq!(scale, 1.0);
     }
 }
+
+/// Ground in a group goes where the group puts it, and is gone while the group
+/// is shrunk to nothing or flat.
+#[test]
+fn the_ground_in_a_group_goes_with_it() {
+    use pulsar_scene_model::hierarchy_transform::world_matrix_of;
+    use pulsar_scene_model::world_ext::SceneWorldExt;
+    use pulsar_scene_model::{SpawnObject, TransformValue};
+    let ground_in = |scale: [f32; 3]| {
+        let mut world = World::new();
+        let group = SpawnObject::new("Group").with_transform(TransformValue {
+            position: [4.0e6, -2.0e6, 1.0e6],
+            rotation: [20.0, 130.0, -45.0],
+            scale,
+        });
+        let group = world.spawn_object(group).unwrap();
+        let planet = SpawnObject::new("Planet")
+            .with_parent(Some(group))
+            .with_transform(TransformValue {
+                position: [1000.0, 200.0, -30.0],
+                rotation: [10.0, 25.0, 40.0],
+                ..TransformValue::default()
+            });
+        let planet = world.spawn_object(planet).unwrap();
+        let terrain = planet_terrain();
+        let ground = pulsar_world_registry::attach_value(&mut world, planet, terrain).unwrap();
+        let there = voxel_component::world::owner_transform(&world, ground);
+        (there, world_matrix_of(&world, planet).unwrap())
+    };
+
+    let (there, matrix) = ground_in([2.0; 3]);
+    let (at, scale) = there.unwrap();
+    assert_eq!(scale, 2.0);
+    let point = DVec3::new(30.0, -500.0, 70.0);
+    let off =
+        (at.position + at.rotation * (point * scale)).distance(matrix.transform_point3(point));
+    assert!(off < 1e-2, "{off} m");
+
+    assert!(ground_in([0.0; 3]).0.is_err());
+    assert!(ground_in([1.0, 0.0, 1.0]).0.is_err());
+}

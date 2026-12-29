@@ -35,6 +35,7 @@ use helio_voxel_world::{
 };
 use pulsar_scene_model::Transform;
 use pulsar_scene_model::frames::world_pose_of;
+use pulsar_scene_model::hierarchy_transform::world_matrix_of;
 use pulsar_scenedb::{Entity, World};
 use pulsar_solids::Ray;
 
@@ -204,6 +205,15 @@ pub fn owner_transform(world: &World, entity: Entity) -> Result<(VolumeTransform
     let owner = pulsar_scene_model::attachments::owner_of(world, entity).unwrap_or(entity);
     if world.get::<Transform>(owner).is_none() {
         return Ok((VolumeTransform::IDENTITY, 1.0));
+    }
+    // What is flat, or shrunk to nothing, has a pose and a scale of its own, but
+    // no ground. Beside its sides, as a turn leaves a little of a volume of 0.
+    let volume = world_matrix_of(world, owner).map_or(0.0, |there| {
+        let sides = there.x_axis.length() * there.y_axis.length() * there.z_axis.length();
+        there.determinant().abs() / sides
+    });
+    if volume.is_nan() || volume < 1.0e-6 {
+        return Err("voxel worlds require a scale that is not zero".into());
     }
     let there = world_pose_of(world, owner)
         .filter(|there| there.pose.position.is_finite() && there.pose.rotation.is_finite())
