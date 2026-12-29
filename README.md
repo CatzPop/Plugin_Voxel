@@ -56,7 +56,7 @@ drawn, its settings and its editor UI. The engine and Helio do not know it by na
 - **Lets fall what a dig leaves hanging**: a felled tree, an undermined ledge. The piece is a body with the weight of its
   materials, can be dug and lies where it fell when the level is saved ([falling pieces](world/docs/falling.md)).
 - **Has asteroid fields**: an `AsteroidFieldComponent` is a ball or a ring of up to 50,000 floating rocks of voxels that
-  turn, share a few dozen shapes and are dug one at a time ([free-form bodies](world/docs/bodies.md)). Physics takes in
+  turn, share a few dozen shapes, are blocks or smooth, and are dug one at a time ([free-form bodies](world/docs/bodies.md)). Physics takes in
   those near something that moves (`pulsar_solids::loose`).
 
 ## Documentation

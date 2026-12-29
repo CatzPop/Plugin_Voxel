@@ -555,52 +555,6 @@ fn in_ground(slot: u32, o: vec3<f32>) -> bool {
     return !SMOOTH || smooth_depth(slot, c, o) >= 0.0;
 }
 
-// The outward normal (unnormalised, the volume's frame) for ground whose
-// distance grows by `g` along each cell axis (axes `f`): a covector, by
-// their inverse transposed. Zero where there is none.
-fn smooth_outward(g: vec3<f32>, f: CellAxes) -> vec3<f32> {
-    let n = -(g.x * f.i0 + g.y * f.i1 + g.z * f.i2);
-    let l = dot(n, n);
-    if !(l > 1e-12) { return vec3<f32>(0.0); }
-    return n * inverseSqrt(l);
-}
-
-// The ground's normal at point `o` in cell `c` of chunk `slot` (axes `f`):
-// of the surface itself (the blend's gradient, which turns at the cells'
-// sides), or `wide` as the difference of its distances half a cell to each
-// side, which does not. Of each axis' two points one is in the cell, the
-// other in the one beside it, else (no stored leaf there: the surface does
-// not reach it) read off the cell's own blend carried on. Zero where the
-// cell stores no surface.
-fn smooth_normal(slot: u32, key: vec4<i32>, c: vec3<i32>, o: vec3<f32>, f: CellAxes, wide: bool) -> vec3<f32> {
-    let index = stored_leaf(slot, c);
-    if index == NONE { return vec3<f32>(0.0); }
-    let own = smooth_cell(index, c);
-    let p = clamp(o - vec3<f32>(c), vec3<f32>(0.0), vec3<f32>(1.0));
-    if !wide { return smooth_outward(smooth_gradient(own, p), f); }
-    var g = vec3<f32>(0.0);
-    for (var axis = 0u; axis < 3u; axis++) {
-        let side = select(-1.0, 1.0, p[axis] >= 0.5);
-        var near = p;
-        near[axis] -= 0.5 * side;
-        var far = p;
-        far[axis] += 0.5 * side;
-        var beside = c;
-        beside[axis] += i32(side);
-        var value = smooth_blend(own, far);
-        let owner = cell_owner(slot, key, beside);
-        if owner.x >= 0 {
-            let there = stored_leaf(u32(owner.x), owner.yzw);
-            if there != NONE {
-                far[axis] -= side;
-                value = smooth_blend(smooth_cell(there, owner.yzw), far);
-            }
-        }
-        g[axis] = side * (value - smooth_blend(own, near));
-    }
-    return smooth_outward(g, f);
-}
-
 // A hit cell's material from its leaf's (or mid's) two (`pair`: what a
 // walk's hit carries): the surface's with air above it, the subsurface's
 // under other cells. A ray entering by the top face (`from_above`) came
@@ -1426,26 +1380,6 @@ fn voxel_in_cell(cell: vec3<i32>, o: vec3<f32>) -> vec3<f32> {
     return clamp(o - vec3<f32>(cell), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
-// Material `m` on smooth ground of normal `shading`: its textures laid
-// along each cell axis the ground faces, blended by how much it does.
-fn draped_look(m: u32, at: LookPoint, np: NoiseParams, shading: vec3<f32>, c: CellAxes) -> Look {
-    let along = vec3<f32>(dot(normalize(c.m0), shading), dot(normalize(c.m1), shading), dot(normalize(c.m2), shading));
-    // Nothing of an axis past 60 degrees from it, where its textures stretch
-    // to twice their length.
-    var share = max(abs(along) - 0.5, vec3<f32>(0.0));
-    share *= share;
-    let first = smooth_axis(along).x;
-    var look = material_look(m, first, u32(along[first] > 0.0), at, np, shading, c);
-    if !look.textured { return look; }
-    var sum = share[first];
-    for (var axis = 0u; axis < 3u; axis++) {
-        if axis == first || share[axis] <= 0.02 * share[first] { continue; }
-        sum += share[axis];
-        look = look_mix(look, material_look(m, axis, u32(along[axis] > 0.0), at, np, shading, c), share[axis] / sum);
-    }
-    return look;
-}
-
 // The frame's surface (`//!use frame_surface`) of face `axis` (`sign` 1 its
 // positive side) of hit cell `cell` of chunk `slot`, of `material` (the
 // material shown there), at eye-relative `position` (volume frame) seen
@@ -1467,7 +1401,7 @@ fn voxel_surface(slot: u32, cell: vec3<i32>, axis: u32, sign: u32, material: u32
     let smooth_ground = 1.0 - under_refined(key, projected);
     let voxel_px = params.planet.y / max(pixel_m, 1e-6);
     let detail = surface_detail(slot, key, cell, axis, sign, local, pixel_m, projected, smooth_ground);
-    var base_mat = material_slot(material);
+    let base_mat = material_slot(material);
     // A footprint along the face over its width (the view's slant).
     let slant = 1.0 / max(abs(dot(shading, view)), 1.0 / 16.0);
     let at = LookPoint(cell, u32(key_level(key.x)) & 31u, key.yzw * 64 + cell, voxel_in_cell(cell, local), local, position,
@@ -1475,20 +1409,7 @@ fn voxel_surface(slot: u32, cell: vec3<i32>, axis: u32, sign: u32, material: u32
     let np = voxel_noise_params(at, c);
     var look: Look;
     if SMOOTH {
-        var other = base_mat;
-        var share = 0.0;
-        let index = stored_leaf(slot, cell);
-        if index != NONE {
-            let mixed = smooth_look(index, cell, clamp(local - vec3<f32>(cell), vec3<f32>(0.0), vec3<f32>(1.0)));
-            base_mat = material_slot(mixed.material);
-            other = material_slot(mixed.other);
-            share = mixed.share;
-        }
-        look = draped_look(base_mat, at, np, shading, c);
-        if share > 0.01 && other != base_mat {
-            let over = draped_look(other, at, np, shading, c);
-            look = look_mix(look, over, height_share(look.height, over.height, share));
-        }
+        look = smooth_ground_look(slot, base_mat, at, np, shading, c);
     } else {
         look = material_look(base_mat, axis, sign, at, np, shading, c);
     }

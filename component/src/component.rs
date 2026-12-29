@@ -153,7 +153,7 @@ pub enum VoxelWorldShape {
     InfinitePlane,
 }
 
-/// What a voxel world's ground looks and collides like.
+/// What the ground of a voxel world, or its rocks, look and collide like.
 #[derive(
     Clone,
     Copy,
@@ -171,6 +171,15 @@ pub enum VoxelSurface {
     Blocks,
     /// Smooth ground: each voxel corner keeps its distance to the surface.
     Smooth,
+}
+
+impl From<VoxelSurface> for helio_voxel_world::Surface {
+    fn from(surface: VoxelSurface) -> Self {
+        match surface {
+            VoxelSurface::Blocks => Self::Blocks,
+            VoxelSurface::Smooth => Self::Smooth,
+        }
+    }
 }
 
 /// The air of a voxel world (`VoxelTerrainComponent::air`): the sky the

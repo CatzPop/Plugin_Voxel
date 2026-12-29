@@ -547,7 +547,7 @@ pub fn validation_sources() -> Vec<(String, String)> {
         .field(&grid, 1)
         .expect("Earth terrain");
     let program = crate::terrain::TerrainField::program(&field);
-    let bodies = crate::bodies::draw_source(false);
+    let bodies = crate::bodies::draw_source(false, true);
     let textured = crate::chunks::scene::scene_source(&bodies, 64);
     let bodies = [
         ("voxel bodies".to_owned(), bodies),
