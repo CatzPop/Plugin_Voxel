@@ -732,21 +732,17 @@ impl Planet {
         if self.features.is_empty() {
             return None;
         }
-        let top = |f: u8, i: i32, j: i32| {
-            features::ground(
-                &self.grid,
-                &*self.field,
-                f,
-                i,
-                j,
-                0,
-                self.column_height(f, i, j, 0),
-            )
-        };
+        let heights = |f: u8, i: i32, j: i32, level: u32| self.column_height(f, i, j, level);
         let near = {
             let mut cache = ShardedPlacements(&self.placements);
-            FeatureEval::with_store(&self.features, &self.grid, &*self.field, &top, &mut cache)
-                .coarse_cell(face, level, i, j, k)
+            FeatureEval::with_store(
+                &self.features,
+                &self.grid,
+                &*self.field,
+                &heights,
+                &mut cache,
+            )
+            .coarse_cell(face, level, i, j, k)
         };
         near.or_else(|| self.far_features_at(level, face, i, j, k))
     }
@@ -757,17 +753,9 @@ impl Planet {
         if level == 0 {
             return None;
         }
-        let ground = features::ground(
-            &self.grid,
-            &*self.field,
-            face,
-            i,
-            j,
-            level,
-            self.column_height(face, i, j, level),
-        );
+        let heights = |f: u8, i: i32, j: i32, level: u32| self.column_height(f, i, j, level);
         self.features
-            .far_cover(&self.grid, &*self.field, face, level, i, j, ground)
+            .far_cover(&self.grid, &*self.field, &heights, face, level, i, j)
             .and_then(|cover| CompiledFeatures::far_cell(level, k, cover))
     }
     /// [`Self::features_of`] a walk's next cell: `nearby` lists what stands
@@ -1526,20 +1514,16 @@ impl Planet {
         let mut features = vec![None; cells];
         let with_features = with_features && !self.features.is_empty();
         if with_features {
-            let top = |f: u8, i: i32, j: i32| {
-                features::ground(
-                    &self.grid,
-                    &*self.field,
-                    f,
-                    i,
-                    j,
-                    0,
-                    self.column_height(f, i, j, 0),
-                )
-            };
+            let heights = |f: u8, i: i32, j: i32, level: u32| self.column_height(f, i, j, level);
             let mut cache = ShardedPlacements(&self.placements);
-            FeatureEval::with_store(&self.features, &self.grid, &*self.field, &top, &mut cache)
-                .brick(face, origin, n, &mut features);
+            FeatureEval::with_store(
+                &self.features,
+                &self.grid,
+                &*self.field,
+                &heights,
+                &mut cache,
+            )
+            .brick(face, origin, n, &mut features);
         }
         let edited = self.edited_in(face, origin, n);
         // A smooth world's samples keep distances two cells over the ground.
@@ -1802,13 +1786,15 @@ impl Planet {
         if self.features.is_empty() {
             return Standing::default();
         }
-        let top = |f: u8, i: i32, j: i32| {
-            let height = self.column_height(f, i, j, 0);
-            features::ground(&self.grid, &*self.field, f, i, j, 0, height)
-        };
+        let heights = |f: u8, i: i32, j: i32, level: u32| self.column_height(f, i, j, level);
         let mut cache = ShardedPlacements(&self.placements);
-        let mut features =
-            FeatureEval::with_store(&self.features, &self.grid, &*self.field, &top, &mut cache);
+        let mut features = FeatureEval::with_store(
+            &self.features,
+            &self.grid,
+            &*self.field,
+            &heights,
+            &mut cache,
+        );
         let spawns = 0..features.features.spawns.len();
         Standing(
             spawns
@@ -3046,7 +3032,14 @@ mod tests {
 
     fn runs_are_the_solid_cells(mut planet: Planet, matter: Matter) {
         let (voxel, face) = (planet.grid().voxel_size(), 2u8);
-        let middle = planet.grid().cells() / 2;
+        let near = |v: i32| [v - 30, v + 31];
+        // With features: where some stand, from the face's middle on.
+        let middle = (0..200)
+            .map(|n| planet.grid().cells() / 2 + n * 250)
+            .find(|&m| {
+                matter == Matter::Ground || !planet.standing(face, near(m), near(m)).0.is_empty()
+            })
+            .expect("a place where something grows");
         let top = planet.generated_top(face, middle, middle, 0);
         // More brushes than stay recent, over and under the ground, small
         // and larger than what bakes into cells.
@@ -3087,12 +3080,10 @@ mod tests {
                 .unwrap();
         }
         let mut split = 0;
-        let near = |v: i32| [v - 30, v + 31];
         let (standing, layers) = match matter {
             Matter::Ground => (Standing::default(), 400),
             Matter::All => (planet.standing(face, near(middle), near(middle)), 150),
         };
-        assert_eq!(standing.0.is_empty(), matter == Matter::Ground);
         for (di, dj) in (0..400).map(|n| (n % 20 * 3 - 30, n / 20 * 3 - 30)) {
             let (i, j) = (middle + di, middle + dj);
             let runs = planet.solid_runs_with(&standing, face, i, j);
@@ -3125,19 +3116,9 @@ mod tests {
         })
         .unwrap();
         let g = planet.grid();
-        let top = |f: u8, i: i32, j: i32| {
-            features::ground(
-                g,
-                planet.field(),
-                f,
-                i,
-                j,
-                0,
-                planet.column_height(f, i, j, 0),
-            )
-        };
+        let heights = |f: u8, i: i32, j: i32, level: u32| planet.column_height(f, i, j, level);
         let mut cache = crate::features::PlacementCache::default();
-        let mut eval = FeatureEval::new(&*planet.features, g, planet.field(), &top, &mut cache);
+        let mut eval = FeatureEval::new(&*planet.features, g, planet.field(), &heights, &mut cache);
         // A feature's solid cell over the terrain, in the column of its
         // anchor, wherever on the planet one grows.
         let mut spots = terrain::Spots::new(g, 40, 40, 3);

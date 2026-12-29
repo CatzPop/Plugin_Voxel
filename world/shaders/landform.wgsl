@@ -733,7 +733,7 @@ fn landform_snowline(t0: i32) -> i32 {
 // The Earthlike snowline's spread by moisture and its rock band (`landform::SNOW_*`).
 const SNOW_WET: i32 = 750000;
 const SNOW_BAND: i32 = 500000;
-const SHORE: i32 = 3000;
+const SHORE: i32 = 1400;
 const SILT: i32 = -40000;
 
 // Strata altitude (mm): layers undulate +-8 m over ~100 m, so cuts through
@@ -859,9 +859,15 @@ fn earthlike_material(p: vec3<i32>, surface: u32, top_height: i32, depth: i32, s
     // Patches of ~1.6 km and ~200 m.
     let broad = noise(p, 17u, seed ^ 0x3C6EF372u);
     let patch_noise = noise(p, 14u, seed ^ 0x5F356495u);
-    if terrain.levels.w > -2147483647 && top_height < terrain.levels.w + scale_q16(patch_noise, SHORE) && slope < 5 && depth < dirt * 3 {
+    let washed = terrain.levels.w > -2147483647 && top_height < terrain.levels.w + scale_q16(patch_noise, SHORE);
+    if washed && slope < 5 && depth < dirt * 3 {
         // Shores and the sea's floor: sand and shingle, silt in the deep.
-        if patch_noise > NOISE_ONE / 3 { return M_GRAVEL; }
+        // Shingle ends in tongues and strewn cells.
+        if patch_noise > NOISE_ONE / 8 {
+            let tongues = noise(p, 11u, seed ^ 0x510E527Fu) / 3 + noise(p, 8u, seed ^ 0x9B05688Cu) / 5;
+            let strewn = (i32((h >> 8u) & 0xffu) - 128) * (NOISE_ONE / 1024);
+            if patch_noise + tongues + strewn > NOISE_ONE * 3 / 8 { return M_GRAVEL; }
+        }
         return select(M_CLAY, M_SAND, top_height > SILT);
     }
     let alluvium = surface == ALLUVIUM;
@@ -892,6 +898,8 @@ fn earthlike_material(p: vec3<i32>, surface: u32, top_height: i32, depth: i32, s
     let gully = select(i32(surface << 24u) >> 24u, 0, alluvium);
     var exposed = outcrop + 2 * alpine - NOISE_ONE + landform_exposure(slope, ground_wet);
     if slope >= 2 { exposed += gully * (NOISE_ONE / 256); }
+    // The sea strips what is too steep for its sand down to the rock.
+    if washed { exposed = max(exposed, 1); }
     if steep || depth >= dirt * 3 || (exposed > 0 && depth < dirt) {
         // Dry lowlands stand on banded sandstone in some provinces.
         if alpine == 0 && wet + 14 * broad < DRY && noise(p, 23u, seed ^ 0x7F4A7C15u) > 0 {

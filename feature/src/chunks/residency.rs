@@ -294,7 +294,11 @@ impl Switches {
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Want {
     turn: Turn,
-    /// In view: the share of the view it will cover, or may, times `error`.
+    /// In view: the share of the view it will cover, or may, times the square
+    /// of `error`. (By `error` alone, far ground that covers little lost its
+    /// turn to near ground for as long as that came: over a slow landing, the
+    /// ground more than three times too coarse was 1.7 times as much. By its
+    /// cube the near ground gets coarser in a fast one.)
     gain: f64,
     /// How much too coarse what is drawn in its place is.
     error: f64,
@@ -1060,7 +1064,7 @@ impl Planner {
                 };
                 Want {
                     turn: Turn::InView,
-                    gain: share * error,
+                    gain: share * error * error,
                     error,
                 }
             }
@@ -2351,12 +2355,14 @@ mod tests {
     }
 
     /// How many levels too coarse the view was drawn, on average over it,
-    /// summed over a flight's seconds; and how long after its end some of it
-    /// was drawn too coarse at all.
+    /// summed over a flight's seconds; how long after its end some of it
+    /// was drawn too coarse at all; and the share of it drawn more than three
+    /// times too coarse, summed over the seconds.
     #[derive(Clone, Copy, Debug)]
     struct Coarse {
         levels: f64,
         last: f64,
+        blocky: f64,
     }
 
     impl Sim {
@@ -2432,6 +2438,7 @@ mod tests {
             let mut coarse = Coarse {
                 levels: 0.0,
                 last: 0.0,
+                blocky: 0.0,
             };
             for n in 1.. {
                 let t = f64::from(n) * rate;
@@ -2443,7 +2450,7 @@ mod tests {
                 };
                 sim.step(eye, velocity, Some(view(axes)));
                 let mut shown: FxHashSet<Footprint> = FxHashSet::default();
-                let (mut bad, mut levels) = (0, 0.0);
+                let (mut bad, mut blocks, mut levels) = (0, 0, 0.0);
                 for ray in 0..RAYS.0 * RAYS.1 {
                     let at = |i: i32, n: i32| (f64::from(i) + 0.5) / f64::from(n) * 2.0 - 1.0;
                     let x = at(ray % RAYS.0, RAYS.0) * half * 16.0 / 9.0;
@@ -2457,10 +2464,12 @@ mod tests {
                     let cell = sim.grid.level_size(fp.level) / sim.planner().config.pixel_angle;
                     if fp.level > 0 {
                         bad += i32::from(cell / d > 1.5);
+                        blocks += i32::from(cell / d > 3.0);
                         levels += (cell / d).log2().max(0.0);
                     }
                 }
                 coarse.levels += levels / f64::from(RAYS.0 * RAYS.1) * rate;
+                coarse.blocky += f64::from(blocks) / f64::from(RAYS.0 * RAYS.1) * rate;
                 let after = t - flight.long();
                 if bad > 0 {
                     coarse.last = after.max(0.0);
@@ -2504,6 +2513,8 @@ mod tests {
                 [false, true].map(|counted| Sim::fly(Flight::Drop, Computer::slow(pace), counted));
             eprintln!("{pace}: {without:?}, counted {with:?}");
             assert!(with.levels < without.levels * 0.85, "{pace}");
+            // A ray or two for a plan or two is nobody's view of a block.
+            assert!(with.blocky < without.blocky + 1e-3, "{pace}");
         }
     }
 
@@ -2566,8 +2577,8 @@ mod tests {
                         let [without, with] =
                             [false, true].map(|counted| Sim::fly(flight, computer, counted));
                         eprintln!(
-                            "COARSE {flight:?}, {computer:?}: {:.3} levels s, gone after {:.2} s; counted {:.3}, {:.2} s",
-                            without.levels, without.last, with.levels, with.last
+                            "COARSE {flight:?}, {computer:?}: {:.3} levels s, gone after {:.2} s, blocky {:.3}; counted {:.3}, {:.2} s, {:.3}",
+                            without.levels, without.last, without.blocky, with.levels, with.last, with.blocky
                         );
                     }
                 });

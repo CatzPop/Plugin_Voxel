@@ -417,7 +417,7 @@ fn tile_columns_main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invoca
         // its canopy.
         var far = 0u;
         if features[0] > 0u {
-            far = far_spawn(job, i, j, p, top, field.x, u32(field.y));
+            far = far_spawn(wg.y, job, i, j, p, top, field.x, u32(field.y));
             if far != 0u {
                 let canopy = column_far(vec4<i32>(field.x, i32(far << 8u), 0, 0));
                 atomicMax(&w_range[1], ((canopy.z - 1) >> job.level) + 1);
@@ -1665,7 +1665,7 @@ const NEAR_LEVELS: u32 = 10u;
 const NO_RELIEF: i32 = 0x7fffffff;
 
 fn spawn_word(s: u32, w: u32) -> u32 {
-    return features[features[1] + 26u * s + w];
+    return features[features[1] + 27u * s + w];
 }
 
 // Whether ground at layer `ground` of a base column (its domain point `p`)
@@ -1676,7 +1676,7 @@ fn spawn_grows_at(s: u32, p: vec3<i32>, ground: i32) -> bool {
     var g = ground;
     let shift = spawn_word(s, 20u);
     if shift > 0u {
-        g += scale_q16(noise(p, shift, spawn_word(s, 5u) ^ 0x7a3de1f1u), bitcast<i32>(spawn_word(s, 19u)));
+        g += scale_q16(noise(p, shift, spawn_word(s, 26u) ^ 0x7a3de1f1u), bitcast<i32>(spawn_word(s, 19u)));
     }
     if g < bitcast<i32>(spawn_word(s, 8u)) || g > bitcast<i32>(spawn_word(s, 9u)) { return false; }
     let lo = bitcast<i32>(spawn_word(s, 21u));
@@ -1718,6 +1718,15 @@ fn spawn_picks_surface(s: u32) -> bool {
     return (spawn_word(s, 6u) | spawn_word(s, 7u) | spawn_word(s, 24u) | spawn_word(s, 25u)) != 0u;
 }
 
+// Whether its rules read the ground around it (`CompiledSpawn::reads_around`).
+fn spawn_reads_around(s: u32) -> bool {
+    return spawn_picks_surface(s) || bitcast<i32>(spawn_word(s, 10u)) < NO_RELIEF;
+}
+
+// How far from an anchor the ground is read for its slope, at least
+// (`features::SLOPE_REACH`).
+const SLOPE_REACH: i32 = 32;
+
 // Whether the mask of a spawn that does takes `material`.
 fn spawn_surface(s: u32, material: u32) -> bool {
     if material >= 128u { return false; }
@@ -1732,8 +1741,10 @@ struct Placed {
     anchor: vec3<i32>,
     turn: u32,
     mirror: bool,
-    // The stamp's reach (columns each way from the anchor).
+    // The stamp's reach (columns each way from the anchor), and that of
+    // what it stands on (`CompiledStamp::stand`).
     reach: i32,
+    stand: i32,
 }
 
 // Spawn `s`'s placement on square `g` from footprint `tile`'s candidates.
@@ -1773,6 +1784,7 @@ fn placed_of(s: u32, g: vec2<i32>, e: vec2<u32>) -> Placed {
     p.turn = (e.x >> 29u) & 3u;
     p.mirror = (e.x >> 31u) == 1u;
     p.reach = i32(stamp_word(p.stamp, 3u));
+    p.stand = i32(stamp_word(p.stamp, 9u));
     return p;
 }
 
@@ -1787,6 +1799,12 @@ fn reaching_squares(s: u32, lo: vec2<i32>, hi: vec2<i32>) -> vec4<i32> {
 // Whether placement `p`'s footprint meets base columns [lo, hi] (inclusive).
 fn placed_meets(p: Placed, lo: vec2<i32>, hi: vec2<i32>) -> bool {
     return p.valid && all(p.anchor.xz - p.reach <= hi) && all(p.anchor.xz + p.reach >= lo);
+}
+
+// Whether placement `p` stands on some of base columns [lo, hi]
+// (inclusive), which later spawns keep out of.
+fn placed_stands(p: Placed, lo: vec2<i32>, hi: vec2<i32>) -> bool {
+    return p.valid && all(p.anchor.xz - p.stand <= hi) && all(p.anchor.xz + p.stand >= lo);
 }
 
 // World offset `d` (x, layer, z) from a placement's anchor in its stamp's
@@ -1890,17 +1908,22 @@ fn part_code(q: Part) -> u32 {
     return select(1u, 2u + q.material, q.material != 0u);
 }
 
-// The far form over level column `(i, j)` of footprint `tile`
-// (`CompiledFeatures::far_cover`: spawns not drawn at its level), whose
-// height is `height` (its top cell `top - 1` at domain point `p`, surface
-// word `surface`): its spawn + 1 (0: none). `tile_columns_main` keeps it
-// over the column's surface word (bits 8 to 13) for the chunks over it
-// (`column_far`).
-fn far_spawn(tile: TileJob, i: i32, j: i32, p: vec3<i32>, top: i32, height: i32, surface: u32) -> u32 {
+// The far form over level column `(i, j)` of footprint `n` of the batch,
+// `tile` (`CompiledFeatures::far_cover`: spawns not drawn at its level),
+// whose height is `height` (its top cell `top - 1` at domain point `p`,
+// surface word `surface`): its spawn + 1 (0: none). `tile_columns_main`
+// keeps it over the column's surface word (bits 8 to 13) for the chunks
+// over it (`column_far`).
+fn far_spawn(n: u32, tile: TileJob, i: i32, j: i32, p: vec3<i32>, top: i32, height: i32, surface: u32) -> u32 {
     let level = tile.level;
     if level == 0u { return 0u; }
     let ground = div_floor(height, world.grid.y);
+    // The ground's rise to the columns `span` base columns on and its
+    // material on that slope, once a column that needs them.
     var material = NONE;
+    let on = clamp(SLOPE_REACH >> level, 1, 8);
+    let span = on << level;
+    var rise = vec2<i32>(0);
     // The middle base column's domain point, which every spawn's fields
     // read (once a column).
     let mid = 1 << (level - 1u);
@@ -1910,21 +1933,30 @@ fn far_spawn(tile: TileJob, i: i32, j: i32, p: vec3<i32>, top: i32, height: i32,
         if feature_drawn(level, s) || far == 0u || !spawn_grows_at(s, base, ground) { continue; }
         // The column holds canopy with the spawn's coverage for odds.
         if (hash3(i, j, i32((level << 3u) | tile.face), spawn_word(s, 5u) ^ 0xfa7f0e55u) >> 16u) >= spawn_word(s, 18u) { continue; }
-        if spawn_picks_surface(s) {
-            if material == NONE {
-                let q = volume_point_half(p, sample_half(top - 1, level));
-                material = ground_material(q, surface, height, 0, 0, (top - 1) << level) & M_ID;
-            }
-            if !spawn_surface(s, material) { continue; }
-        }
         let shift = spawn_word(s, 3u);
         if shift > 0u {
             let threshold = bitcast<i32>(spawn_word(s, 4u));
             var grows = threshold < 0;
             if level < spawn_word(s, 16u) {
-                grows = noise(base, shift, spawn_word(s, 5u) ^ 0x632be5abu) > threshold;
+                grows = noise(base, shift, spawn_word(s, 26u) ^ 0x632be5abu) > threshold;
             }
             if !grows { continue; }
+        }
+        if spawn_reads_around(s) {
+            if material == NONE {
+                let cells = world.grid.z >> level;
+                let i1 = select(max(i - on, 0), i + on, i + on < cells);
+                let j1 = select(max(j - on, 0), j + on, j + on < cells);
+                rise.x = div_floor(generation_tile_column(n, tile.face, i1, j, level, true).x, world.grid.y) - ground;
+                rise.y = div_floor(generation_tile_column(n, tile.face, i, j1, level, true).x, world.grid.y) - ground;
+                let slope = 8 * gradient_length(rise.x, rise.y) / span;
+                let q = volume_point_half(p, sample_half(top - 1, level));
+                material = ground_material(q, surface, height, 0, slope, (top - 1) << level) & M_ID;
+            }
+            if spawn_picks_surface(s) && !spawn_surface(s, material) { continue; }
+            // How far the ground rises across a stamp on that slope.
+            let most = bitcast<i32>(spawn_word(s, 10u));
+            if most < NO_RELIEF && abs(rise.x) + abs(rise.y) > rise_allowed(most, span, 2 * i32(spawn_word(s, 1u))) { continue; }
         }
         return s + 1u;
     }
@@ -2059,7 +2091,7 @@ fn without_bit(m: vec2<u32>, b: u32) -> vec2<u32> {
 fn round_placement(b: u32) -> Placed {
     let anchor = w_feature_anchor[b];
     let turn = w_feature_turn[b];
-    return Placed(true, false, w_feature_stamp[b], anchor.xyz, turn & 3u, turn >= 4u, anchor.w);
+    return Placed(true, false, w_feature_stamp[b], anchor.xyz, turn & 3u, turn >= 4u, anchor.w, 0);
 }
 
 // Level column `(i, j)` of footprint `tile` from layer `k0` (its
@@ -2225,8 +2257,9 @@ fn block_square(job: BlockJob, li: u32) -> vec2<i32> {
 
 // Spawn `s`'s candidate anchor on square `g` of `face`, where its rules
 // that read no terrain pass (density, the footprint on the face, the
-// field): its column and the reach of its footprint's corners the relief
-// rule reads (0: none); w 0 when it does not grow.
+// field): its column and how far off the corners of the square whose
+// ground its rules read are (0: they read none); w 0 when it does not
+// grow.
 fn candidate_anchor(face: u32, s: u32, g: vec2<i32>) -> vec4<i32> {
     let a = candidate_square(face, s, g);
     if a.w == 0 || (spawn_word(s, 3u) > 0u && !candidate_field(s, domain_point(face, a.x, a.y, 0u))) { return vec4<i32>(0); }
@@ -2237,7 +2270,7 @@ fn candidate_anchor(face: u32, s: u32, g: vec2<i32>) -> vec4<i32> {
 // base column's).
 fn candidate_field(s: u32, p: vec3<i32>) -> bool {
     let shift = spawn_word(s, 3u);
-    return shift == 0u || noise(p, shift, spawn_word(s, 5u) ^ 0x632be5abu) > bitcast<i32>(spawn_word(s, 4u));
+    return shift == 0u || noise(p, shift, spawn_word(s, 26u) ^ 0x632be5abu) > bitcast<i32>(spawn_word(s, 4u));
 }
 
 // `candidate_anchor` but for the field.
@@ -2253,17 +2286,18 @@ fn candidate_square(face: u32, s: u32, g: vec2<i32>) -> vec4<i32> {
     let i = g.x * sp + inset + i32(hash3(g.x, g.y, f, seed ^ 0x9e3779b9u) % slack);
     let j = g.y * sp + inset + i32(hash3(g.x, g.y, f, seed ^ 0x85ebca6bu) % slack);
     let n = world.grid.z;
-    if i < reach || j < reach || i >= n - reach || j >= n - reach { return vec4<i32>(0); }
+    let edge = max(reach, SLOPE_REACH);
+    if i < edge || j < edge || i >= n - edge || j >= n - edge { return vec4<i32>(0); }
     var d = 0;
-    if bitcast<i32>(spawn_word(s, 10u)) < NO_RELIEF {
+    if spawn_reads_around(s) {
         let stamp = features[spawn_word(s, 12u) + hash3(g.x, g.y, f, seed ^ 0xc2b2ae35u) % spawn_word(s, 13u)];
-        d = max(i32(stamp_word(stamp, 3u)), 1);
+        d = max(i32(stamp_word(stamp, 3u)), SLOPE_REACH);
     }
     return vec4<i32>(i, j, d, 1);
 }
 
-// The column a candidate's ground read `c` is (0 its anchor, 1-4 its
-// footprint's corners).
+// The column a candidate's ground read `c` is (0 its anchor, 1-4 the
+// corners of the square around it).
 fn candidate_read(a: vec4<i32>, c: u32) -> vec2<i32> {
     if c == 0u { return a.xy; }
     return a.xy + vec2<i32>(select(-a.z, a.z, ((c - 1u) & 1u) != 0u), select(-a.z, a.z, c >= 3u));
@@ -2356,7 +2390,7 @@ fn feature_block_nodes_main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local
 fn feature_block_grounds_main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
     let job = block_job(wg.x);
     let c = wg.y;
-    if c > 0u && bitcast<i32>(spawn_word(job.spawn, 10u)) >= NO_RELIEF {
+    if c > 0u && !spawn_reads_around(job.spawn) {
         return;
     }
     let r = li * 5u + c;
@@ -2376,6 +2410,13 @@ fn feature_block_grounds_main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(loc
     let col = feature_ground(wg.x, r, job.face, at.x, at.y);
     feature_blocks[g_at] = bitcast<u32>(col.x);
     feature_blocks[g_at + 1u] = bitcast<u32>(col.y);
+}
+
+// The most a rise may be for `rise * reach <= most * span` (all positive;
+// `most * span` past an i32 allows any).
+fn rise_allowed(most: i32, span: i32, reach: i32) -> i32 {
+    if most > 0x7fffffff / span { return 0x7fffffff; }
+    return most * span / reach;
 }
 
 // The block jobs' raw candidates (a workgroup a job, a lane a square) into
@@ -2405,34 +2446,43 @@ fn feature_block_candidates_main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(
         feature_blocks[out_at + 1u] = 0u;
         return;
     }
-    if spawn_picks_surface(s) {
-        // The terrain's rules at its top cell on level ground.
-        let q = volume_point_half(p, ((ground - 1) << 1u) + 1);
-        if !spawn_surface(s, ground_material(q, surf_raw & 0xffu, h_raw, 0, 0, ground - 1) & M_ID) {
-            feature_blocks[out_at] = 0u;
-            feature_blocks[out_at + 1u] = 0u;
-            return;
-        }
-    }
-    let max_relief = bitcast<i32>(spawn_word(s, 10u));
-    if max_relief < NO_RELIEF {
+    let seed = spawn_word(s, 5u);
+    let v = hash3(g.x, g.y, i32(job.face), seed ^ 0xc2b2ae35u);
+    let index = v % spawn_word(s, 13u);
+    if spawn_reads_around(s) {
+        // The ground at the corners of the square around it: its slope
+        // there, and how far it rises across the stamp.
+        var corner: array<i32, 4>;
         var lo = ground;
         var hi = ground;
-        for (var c = 1u; c < 5u; c++) {
-            let h = div_floor(bitcast<i32>(feature_blocks[base_g + 2u * c]), world.grid.y);
-            lo = min(lo, h);
-            hi = max(hi, h);
+        for (var c = 0u; c < 4u; c++) {
+            corner[c] = div_floor(bitcast<i32>(feature_blocks[base_g + 2u * (c + 1u)]), world.grid.y);
+            lo = min(lo, corner[c]);
+            hi = max(hi, corner[c]);
         }
-        if hi - lo > max_relief {
+        let d = anchor.z;
+        let di = corner[1] + corner[3] - corner[0] - corner[2];
+        let dj = corner[2] + corner[3] - corner[0] - corner[1];
+        var grows = true;
+        if spawn_picks_surface(s) {
+            // The terrain's rules at its top cell on that slope.
+            let q = volume_point_half(p, ((ground - 1) << 1u) + 1);
+            let slope = 2 * gradient_length(di, dj) / d;
+            grows = spawn_surface(s, ground_material(q, surf_raw & 0xffu, h_raw, 0, slope, ground - 1) & M_ID);
+        }
+        let max_relief = bitcast<i32>(spawn_word(s, 10u));
+        if max_relief < NO_RELIEF {
+            let reach = max(i32(stamp_word(features[spawn_word(s, 12u) + index], 3u)), 1);
+            // `(hi - lo) reach > max_relief d`, within an i32.
+            grows = grows && (hi - lo) <= rise_allowed(max_relief, d, reach);
+        }
+        if !grows {
             feature_blocks[out_at] = 0u;
             feature_blocks[out_at + 1u] = 0u;
             return;
         }
     }
     let sp = i32(spawn_word(s, 0u));
-    let seed = spawn_word(s, 5u);
-    let v = hash3(g.x, g.y, i32(job.face), seed ^ 0xc2b2ae35u);
-    let index = v % spawn_word(s, 13u);
     let k = ground - bitcast<i32>(spawn_word(s, 11u));
     feature_blocks[out_at] = 1u | (u32(i - g.x * sp) << 1u) | (u32(j - g.y * sp) << 11u) | (index << 21u) | (((v >> 8u) & 3u) << 29u) | (((v >> 10u) & 1u) << 31u);
     feature_blocks[out_at + 1u] = bitcast<u32>(k);
@@ -2460,7 +2510,7 @@ fn tile_block_candidate(t: u32, job: TileJob, s: u32, g: vec2<i32>) -> Placed {
 // Each computed footprint's near spawns' candidates (`wg.y` a footprint, a
 // lane a square) into its pool slot: their raw candidates from the blocks,
 // excluded where it reaches the footprint and an earlier spawn's raw
-// candidate meets its footprint, else placed (the footprint's ranges
+// candidate stands on its footprint, else placed (the footprint's ranges
 // raised over it). (`tile_columns_main` raised them over its far forms'
 // canopies.)
 @compute @workgroup_size(64)
@@ -2492,7 +2542,7 @@ fn tile_features_main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invoc
             let ge = reaching_squares(e, flo, fhi);
             for (var gy = ge.y; gy <= ge.w && !excluded; gy++) {
                 for (var gx = ge.x; gx <= ge.z && !excluded; gx++) {
-                    excluded = placed_meets(tile_block_candidate(t, job, e, vec2<i32>(gx, gy)), flo, fhi);
+                    excluded = placed_stands(tile_block_candidate(t, job, e, vec2<i32>(gx, gy)), flo, fhi);
                 }
             }
         }

@@ -720,6 +720,19 @@ fn ray_plane(view_proj: Mat4, size: [u32; 2]) -> [[f32; 4]; 3] {
 /// residency settles before `ChunkWorld::settled` stops waiting for them.
 const PAGES_SETTLE_FRAMES: u64 = 180;
 
+/// One pixel's sun ray in so many asks for a page a frame (`ask_ray_pages`
+/// in chunk_draw.wgsl), a power of two.
+const ASK_SHARE: u64 = 4;
+/// The stretches a narrow ray reads the sun's pages in (`banded_occlusion`
+/// in chunk_draw.wgsl): it asks for one of them a turn. A power of two.
+const SUN_BANDS: u64 = 4;
+/// Frames in which the pixels' sun rays ask for the pages they read: as many
+/// as one ray takes to have each of its turns, if it keeps its row of the
+/// stream. (Rows are dealt anew a frame, so a ray may miss a turn; a page
+/// that many read is asked for all the same, and a ray without its page
+/// walks.)
+const ASK_ROUND: u64 = ASK_SHARE * SUN_BANDS;
+
 /// `FaceEye` of chunk_grid.wgsl: an eye on one face's grid.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
@@ -2287,6 +2300,8 @@ fn draw_source(form: Form, counting: bool) -> String {
     };
     (helio_core::shader::PRELUDE.to_owned() + &format!("const DOMAIN_UNIT: f32 = {};\nconst SMOOTH: bool = {};\nconst SHAPES: bool = {};\n", crate::grid::DOMAIN_UNIT, form.smooth, form.shaped) + &helio_core::shader::hot::source_text(helio_voxel_world::wgsl::DIR, helio_voxel_world::wgsl::NOISE_PATH, helio_voxel_world::wgsl::NOISE) + helio_voxel_world::wgsl::SMOOTH + helio_scene_join::SCENE_JOIN_COMMON_SNIPPET.source + helio_light_api::SUN_OCCLUSION_SNIPPET.source + helio_light_api::SUN_OCCLUSION_REQUESTS_SNIPPET.source + helio_frame_api::rays::stream::SNIPPET.source + helio_frame_api::rays::stream::SURFACE_SNIPPET.source + helio_frame_api::gbuffer::SURFACE_SNIPPET.source + helio_mats::MATERIAL_ROW_SNIPPET.source + helio_foliage_api::GROUND_SNIPPET.source + helio_frame_api::gbuffer::OUTPUT_SNIPPET.source + &source("shaders/chunk_grid.wgsl", include_str!("../../shaders/chunk_grid.wgsl")) + &source("shaders/chunk_tree.wgsl", include_str!("../../shaders/chunk_tree.wgsl")) + &source("shaders/chunk_look.wgsl", include_str!("../../shaders/chunk_look.wgsl")) + &source("shaders/chunk_draw.wgsl", include_str!("../../shaders/chunk_draw.wgsl")))
         .replace("PAGE_TURN_VALUE", &format!("{:?}", sun_pages::MAX_TURN as f32))
+        .replace("ASK_SHARE_VALUE", &format!("{ASK_SHARE}u"))
+        .replace("SUN_BANDS_VALUE", &format!("{SUN_BANDS}u"))
         .replace("COUNTERS", if counting { "@group(0) @binding(9) var<storage, read_write> counters: array<atomic<u32>, 256>;" } else { "" })
         .replace("WCOUNT(1)", &wcount(1))
         .replace("WCOUNT(3)", &wcount(3))
@@ -5209,12 +5224,13 @@ impl ChunkWorld {
     }
 
     /// Whether the residency has settled ([`Self::residency_settled`]) and
-    /// the sun's occlusion pages with it: none asked for and missing, none
-    /// whose terrain changed, none traced through a coarser cut still to
-    /// trace again (or the atlas is full, or [`PAGES_SETTLE_FRAMES`] went by
-    /// since the residency settled: what it cannot finish never holds a
-    /// host's wait). Shots and tests that wait for this see converged
-    /// shadows.
+    /// the sun's occlusion pages with it: a whole round of the pixels'
+    /// requests heard since then ([`ASK_ROUND`]), and none asked for left to
+    /// trace (missing, over changed terrain, or traced through a coarser cut;
+    /// [`SunPageStats::left`]) after the last frame's. Or the atlas is full,
+    /// or [`PAGES_SETTLE_FRAMES`] went by since the residency settled: what
+    /// it cannot finish never holds a host's wait. Shots and tests that wait
+    /// for this see converged shadows.
     pub fn settled(&self) -> bool {
         self.drawable
             && self.residency_settled()
@@ -5223,12 +5239,16 @@ impl ChunkWorld {
                     .sun_rest
                     .moved_within(SUN_REST_FRAMES + SUN_REST_ASK_FRAMES, self.sun_frame))
             && self.sun_occlusion.as_ref().is_none_or(|o| {
+                // No pages drawn last frame: none to wait for.
+                let Some(from) = o.round_from else {
+                    return true;
+                };
                 let pages = o.pages.lock();
                 let s = pages.stats();
                 // The stats of a plan made for the settled residency (the
                 // planner runs a frame or more behind): an earlier plan's
                 // have not queued the coarse pages a settled cut retraces.
-                (pages.stats_current() && s.missing == 0 && s.stale == 0 && s.coarse == 0)
+                (pages.stats_current() && s.left == 0 && pages.heard(from, ASK_ROUND))
                     || s.out_of_pages
                     || o.settled_since
                         .is_some_and(|f| o.drawn_frame + 1 >= f + PAGES_SETTLE_FRAMES)
@@ -5281,8 +5301,19 @@ impl ChunkWorld {
                 )
             })
             .collect();
+        let pages = self.sun_occlusion.as_ref().map_or_else(
+            || "none".to_owned(),
+            |o| {
+                let pages = o.pages.lock();
+                format!(
+                    "left {} round heard {}",
+                    pages.stats().left,
+                    o.round_from.is_none_or(|f| pages.heard(f, ASK_ROUND)),
+                )
+            },
+        );
         format!(
-            "{}; unplanned {} pending {} readbacks {} fading {} ground {}",
+            "{}; unplanned {} pending {} readbacks {} fading {} ground {}; sun pages {pages}",
             volumes.join("; "),
             self.unplanned.len(),
             self.pending.is_some(),
@@ -6173,6 +6204,11 @@ impl ChunkWorld {
         eye: DVec3,
         sun: Vec3,
     ) {
+        // Until the pages are drawn below, nothing waits for them.
+        let round_from = self
+            .sun_occlusion
+            .as_mut()
+            .and_then(|o| o.round_from.take());
         if !self.drawable {
             return;
         }
@@ -6216,6 +6252,7 @@ impl ChunkWorld {
         let changes = std::mem::take(&mut self.occluder_changes);
         let refined = std::mem::take(&mut self.occluder_refined);
         let settled = self.residency_settled();
+        let rays_ask = settled && self.ray_pipelines_ready();
         let o = self
             .sun_occlusion
             .get_or_insert_with(|| SunOcclusion::new(&self.device, voxel, &self.sun_pages));
@@ -6242,6 +6279,11 @@ impl ChunkWorld {
         };
         o.drawn_frame = frame;
         o.settled_since = settled.then(|| o.settled_since.unwrap_or(frame));
+        o.round_from = Some(match round_from {
+            Some(from) if rays_ask => from,
+            _ if rays_ask => frame,
+            _ => frame + 1,
+        });
         // This frame's inputs go to the planner's thread for the next frame
         // (at once when it is free, else with the next frames'); the plan it
         // made from earlier frames' is traced if it is done (made while the

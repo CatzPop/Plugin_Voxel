@@ -46,7 +46,7 @@ drawn, its settings and its editor UI. The engine and Helio do not know it by na
   its surface, blocks and smooth ground alike ([collisions](world/docs/collisions.md)),
   and NPCs walk on it, around its trees and rocks. It says what it is made of at each place (grass, snow, the
   planks of a wall), so steps, impacts and walls sound of it; a world's own materials do not say yet. A planet also tells its floors all the way round (`round_footing`),
-  which navigation does not read yet: NPCs walk around its top only.
+  so NPCs walk round all of it.
 - **Is a place to stand, all the way round**: a planet pulls toward its centre out to its reach (`pulsar_gravity`),
   so bodies, characters, cameras and particles near it take its up, and ground that moves carries what stands on it.
   A level holds any number of worlds; **Add a Planet** in the terrain's panel puts one in the sky of the first, with

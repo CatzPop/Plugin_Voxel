@@ -129,13 +129,21 @@ fn a_tree_falls_when_its_trunk_is_cut() {
     .unwrap();
     let grid = *planet.grid();
     let mut felled = 0;
-    for t in 0..64 {
+    for t in 0..512 {
         let a = f64::from(t) * 0.37;
         let way = DVec3::new(a.cos(), 0.8 + 0.1 * (a * 1.3).sin(), a.sin()).normalize();
         let foot = planet.surface_point_of(way * planet.outer_radius(), 0.0, Matter::Ground);
+        // Trees stand on land, on trunks wider than three cells.
+        if foot.length() < crate::planet::EARTH_RADIUS {
+            continue;
+        }
         let near = grid.locate(foot).0;
         let trunk = (-60..60)
-            .flat_map(|dj| (-60..60).map(move |di| (near.i + di, near.j + dj)))
+            .step_by(3)
+            .flat_map(|dj| {
+                let along = (-60..60).step_by(3);
+                along.map(move |di| (near.i + di, near.j + dj))
+            })
             .map(|(i, j)| Cell::new(near.face, i, j, planet.terrain_top(near.face, i, j) + 12))
             .find(|&cell| planet.solid(cell) && planet.loose_at(cell, MAX_LOOSE).is_none());
         let Some(trunk) = trunk else { continue };
