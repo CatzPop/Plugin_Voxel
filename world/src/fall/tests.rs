@@ -129,7 +129,9 @@ fn a_tree_falls_when_its_trunk_is_cut() {
     .unwrap();
     let grid = *planet.grid();
     let mut felled = 0;
-    for t in 0..512 {
+    // Where trees stood last; elsewhere only if the preset's woods have moved.
+    let known = [19, 121, 155];
+    for t in known.into_iter().chain(0..512) {
         let a = f64::from(t) * 0.37;
         let way = DVec3::new(a.cos(), 0.8 + 0.1 * (a * 1.3).sin(), a.sin()).normalize();
         let foot = planet.surface_point_of(way * planet.outer_radius(), 0.0, Matter::Ground);

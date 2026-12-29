@@ -433,6 +433,16 @@ fn waves(o: &Octave, level: u32) -> bool {
     o.shift >= level + dunes::RESOLVED_SHIFT
 }
 
+/// Whether what `o` adds to is ground that erosion steers by: only then does
+/// anything read its gradient.
+#[inline]
+fn steers(k: &LandformConstants, o: &Octave) -> bool {
+    matches!(
+        k.layers[o.layer()].kind,
+        StackLayer::CONTINENTS | StackLayer::MOUNTAINS
+    )
+}
+
 /// Largest relief (height units) of the octaves `level` omits: what finer
 /// levels may add to its heights (the planet maps' bound on the terrain a
 /// map texel does not resolve).
@@ -1113,7 +1123,7 @@ fn macro_node(k: &LandformConstants, node: IVec3, level: u32, erosion: bool) -> 
         let l = o.layer();
         match o.class() {
             CONTINENT | REGION => {
-                let (n, d) = if erosion {
+                let (n, d) = if erosion && steers(k, o) {
                     noise_fine_grad(q, o.shift, o.seed)
                 } else {
                     (noise_fine(q, o.shift, o.seed), IVec3::ZERO)
@@ -1289,10 +1299,19 @@ pub(crate) struct SingleRate {
 
 impl SingleRate {
     pub(crate) fn new(k: &LandformConstants, level: u32) -> Self {
-        Self {
-            ops: level_ops(k, level, false),
-            level,
+        let mut ops = level_ops(k, level, false);
+        let octave = |op: &u16| &k.octaves[usize::from(op & OP_INDEX)];
+        // Sand changes a height by its waves and by the fine shapes that it
+        // covers. A level that shows neither need not know where it lies.
+        let shows = |o: &Octave| match o.class() {
+            DUNE => waves(o, level),
+            CONTINENT | REGION | RIDGE | HILLS | CRATER | BASIN => false,
+            _ => true,
+        };
+        if !ops.iter().any(|op| shows(octave(op))) {
+            ops.retain(|op| k.layers[octave(op).layer()].base_kind() != StackLayer::DUNES);
         }
+        Self { ops, level }
     }
     pub(crate) fn height(&self, k: &LandformConstants, p: IVec3) -> i32 {
         parts(k, None, p, self.level, None, self.ops.iter().copied()).0
@@ -1410,7 +1429,7 @@ fn parts(
         }
         match o.class() {
             CONTINENT | REGION => {
-                let (n, d) = if erosion {
+                let (n, d) = if erosion && steers(k, o) {
                     noise_fine_grad(q, o.shift, o.seed)
                 } else {
                     (noise_fine(q, o.shift, o.seed), IVec3::ZERO)
@@ -1470,6 +1489,10 @@ fn parts(
                     if supply > 0 && layer.b < ONE {
                         let wet = maps.map_or(k.maps[2][2], |m| planet_maps::climate(m, p, 0).1);
                         supply = mul16(supply, dunes::on_moisture(wet, layer.b));
+                    }
+                    // Most columns have no sand, and need no wind.
+                    if supply == 0 {
+                        return (0, (IVec3::ZERO, IVec3::ZERO));
                     }
                     let heading = (layer.kind >> 16) as i32;
                     (supply, dunes::wind(plane, k.levels[0], heading, up))
