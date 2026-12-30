@@ -74,6 +74,6 @@ mod tests {
                 }
             }
         }
-        assert!(hit > 1000 && culled > 5000, "{hit} {culled}");
+        assert!(hit > 500 && culled > 10_000, "{hit} {culled}");
     }
 }
