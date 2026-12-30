@@ -565,13 +565,21 @@ fn smooth_outward(g: vec3<f32>, f: CellAxes) -> vec3<f32> {
     return n * inverseSqrt(l);
 }
 
+// Whether cell `c` of the chunk of key `key` lies past its face's last
+// columns. A chunk there is stored whole, but those cells hold no ground:
+// what lies past the edge is the next face's, on a grid of its own.
+fn past_face(key: vec4<i32>, c: vec3<i32>) -> bool {
+    let cells = i32(params.table.y >> u32(key_level(key.x)));
+    return any(key.yz * 64 + c.xy >= vec2<i32>(cells));
+}
+
 // The ground's normal at point `o` in cell `c` of chunk `slot` (axes `f`):
 // of the surface itself (the blend's gradient, which turns at the cells'
 // sides), or `wide` as the difference of its distances half a cell to each
 // side, which does not. Of each axis' two points one is in the cell, the
 // other in the one beside it, else (no stored leaf there: the surface does
-// not reach it) read off the cell's own blend carried on. Zero where the
-// cell stores no surface.
+// not reach it; or a cell past the face's edge) read off the cell's own blend
+// carried on. Zero where the cell stores no surface.
 fn smooth_normal(slot: u32, key: vec4<i32>, c: vec3<i32>, o: vec3<f32>, f: CellAxes, wide: bool) -> vec3<f32> {
     let index = stored_leaf(slot, c);
     if index == NONE { return vec3<f32>(0.0); }
@@ -589,7 +597,7 @@ fn smooth_normal(slot: u32, key: vec4<i32>, c: vec3<i32>, o: vec3<f32>, f: CellA
         beside[axis] += i32(side);
         var value = smooth_blend(own, far);
         let owner = cell_owner(slot, key, beside);
-        if owner.x >= 0 {
+        if owner.x >= 0 && !past_face(key, beside) {
             let there = stored_leaf(u32(owner.x), owner.yzw);
             if there != NONE {
                 far[axis] -= side;
