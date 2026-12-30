@@ -80,6 +80,7 @@ fn the_inspector_shows_the_whole_world_description() {
             "edge_darkening",
             "step_softness",
             "editable",
+            "block_events",
             "falling",
             "largest_piece",
             "most_pieces",
