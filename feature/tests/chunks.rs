@@ -1002,8 +1002,8 @@ fn a_plan_is_generated_once() {
         assert!(world.frame < 4000, "residency did not settle: {stats:?}");
     }
     eprintln!("settled in {} frames, {emptied} found empty", world.frame);
-    // 4104, every run; 5659 when those a plan still wanted were generated
-    // again each frame until the next.
+    // About 4200; 5659 when those a plan still wanted were generated again
+    // each frame until the next.
     assert!(
         (100..4_900).contains(&emptied),
         "{emptied} chunks found empty"
