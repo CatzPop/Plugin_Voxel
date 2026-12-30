@@ -629,6 +629,10 @@ struct State {
     watch_taken: FxHashMap<u64, u64>,
     watched: FxHashMap<u64, (Query, Answer)>,
     next_ticket: u64,
+    /// The bricks sampled so far, and those left the last time those over
+    /// budget went ([`sample`]).
+    came: usize,
+    kept: usize,
     stop: bool,
 }
 
@@ -646,11 +650,13 @@ const FRESH_WANTED: usize = 64;
 /// between are looked through as they are until there are enough to sort
 /// in. Entries of bricks no longer wanted are skipped when met.
 ///
-/// Where no focus tells them apart they are taken in the order they were last
-/// asked for: who goes fast asks, again and again, for what it comes to first
-/// before what is further on. A brick a read asked for that nobody has asked
-/// for since is one that it passed, or needs no more: those wait until nothing
-/// else does.
+/// Where no focus tells them apart they are taken in the order they were first
+/// asked for: who goes fast asks for what it comes to first before what is
+/// further on. Asking again does not change it: whoever asks for thousands is
+/// always in the middle of doing so, and those asked for again already would
+/// come last, the first ones again and again. A brick a read asked for that
+/// nobody has asked for since is one that it passed, or needs no more: those
+/// wait until nothing else does.
 #[derive(Default)]
 struct Wanted {
     set: FxHashMap<BrickKey, Ask>,
@@ -660,9 +666,6 @@ struct Wanted {
     sorted: Vec<Place>,
     fresh: Vec<BrickKey>,
     resort: bool,
-    /// Reads asked again since the last sort, which was then.
-    asked_again: bool,
-    sorted_at: Option<Instant>,
     /// Those nobody asks for any more, the last one passed at the end.
     passed: Vec<BrickKey>,
 }
@@ -670,9 +673,6 @@ struct Wanted {
 /// How long after a read asked for a brick it is still taken to need it:
 /// readers ask again every frame or step until they have it.
 const NEEDED: Duration = Duration::from_millis(100);
-/// How long bricks are taken in the order they were asked for before the last
-/// asks change it.
-const ORDERED: Duration = Duration::from_millis(10);
 
 /// A wanted brick's distance, its turn and the brick.
 type Place = (f64, u64, BrickKey);
@@ -709,22 +709,19 @@ impl Wanted {
 
     fn ask(&mut self, key: BrickKey, last: Option<Instant>) -> bool {
         let turn = self.asks;
-        let ask = match self.set.entry(key) {
-            Entry::Vacant(entry) => entry.insert(Ask { turn, last }),
-            Entry::Occupied(entry) => {
-                let ask = entry.into_mut();
+        match self.set.entry(key) {
+            Entry::Vacant(entry) => _ = entry.insert(Ask { turn, last }),
+            Entry::Occupied(mut entry) => {
+                let ask = entry.get_mut();
                 let back = last.is_some_and(|now| ask.is_passed(now));
                 ask.last = ask.last.and(last);
-                ask.turn = turn;
-                self.asked_again = true;
                 if !back {
-                    self.asks += 1;
                     return false;
                 }
-                ask
+                ask.turn = turn;
             }
-        };
-        self.asks = ask.turn + 1;
+        }
+        self.asks += 1;
         self.fresh.push(key);
         true
     }
@@ -742,9 +739,7 @@ impl Wanted {
     ) -> Option<BrickKey> {
         let now = Instant::now();
         let before = |a: &Place, b: &Place| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1));
-        let other_order =
-            self.asked_again && self.sorted_at.is_none_or(|sorted| now - sorted > ORDERED);
-        if self.resort || other_order || self.fresh.len() > FRESH_WANTED {
+        if self.resort || self.fresh.len() > FRESH_WANTED {
             self.sorted.clear();
             self.passed.clear();
             for (key, ask) in &self.set {
@@ -758,8 +753,6 @@ impl Wanted {
             self.passed.sort_unstable_by_key(|key| self.set[key].last);
             self.fresh.clear();
             self.resort = false;
-            self.asked_again = false;
-            self.sorted_at = Some(now);
         }
         loop {
             // The bricks that are still wanted there, those passed by put aside.
@@ -948,6 +941,8 @@ impl WorldQueries {
                 watch_taken: Default::default(),
                 watched: Default::default(),
                 next_ticket: 1,
+                came: 0,
+                kept: 0,
                 stop: false,
             }),
             work: Condvar::new(),
@@ -2176,11 +2171,22 @@ fn sample(shared: &Shared, key: BrickKey, planet: &Planet, pending: &[Brush], ep
             if state.changing {
                 state.inserted.push(key);
             }
-            shared
-                .bricks
-                .write()
-                .expect("bricks")
-                .insert(key, Arc::new(brick));
+            let kept = {
+                let mut bricks = shared.bricks.write().expect("bricks");
+                bricks.insert(key, Arc::new(brick));
+                bricks.len()
+            };
+            // With no focus that moves, this is what tells old from new.
+            state.came += 1;
+            if state.came.is_multiple_of(shared.budget / 16) {
+                shared.tick.fetch_add(1, Ordering::Relaxed);
+            }
+            // It goes over all of them, so many go at once: again when a
+            // quarter of the budget came since.
+            if kept > state.kept.max(shared.budget) + shared.budget / 4 {
+                evict(shared, &state, shared.tick.load(Ordering::Relaxed));
+                state.kept = shared.bricks.read().expect("bricks").len();
+            }
             return;
         }
         let Some(newer) = (have..shown)
@@ -2895,8 +2901,8 @@ mod tests {
         assert_eq!(hit.id, 6);
     }
 
-    /// The nearest a focus come first; with none, those last asked for, in that
-    /// order; at the end those that nobody asks for any more.
+    /// The nearest a focus come first; with none, those asked for first; at the
+    /// end those that nobody asks for any more.
     #[test]
     fn wanted_bricks_come_in_the_order_they_are_needed() {
         let key = |i: i32| BrickKey {
@@ -2916,13 +2922,12 @@ mod tests {
         for i in 0..200 {
             assert!(wanted.read(key(i), now));
         }
-        // It turned: it now comes to the last ones first, and to no others.
-        for i in (100..200).rev() {
+        // It is taken from while they are asked for again: the first stay first.
+        for i in 0..100 {
             assert!(!wanted.read(key(i), now));
         }
         let taken = take(&mut wanted, far);
-        assert_eq!(taken[..100], (0..100).collect::<Vec<_>>());
-        assert_eq!(taken[100..], (100..200).rev().collect::<Vec<_>>());
+        assert_eq!(taken, (0..200).collect::<Vec<_>>());
 
         let Some(long_ago) = now.checked_sub(NEEDED * 2) else {
             return;
@@ -2944,6 +2949,37 @@ mod tests {
         }
         let near = take(&mut wanted, |key| -f64::from(key.i));
         assert_eq!(near, (0..200).rev().collect::<Vec<_>>());
+    }
+
+    /// Who flies on for hours asks for ever more bricks: those behind go, with no
+    /// focus either.
+    #[test]
+    fn bricks_over_the_budget_go() {
+        let planet = Arc::new(Planet::new(PlanetRecipe::default()).unwrap());
+        let foot = planet.surface_point(DVec3::Z, 0.0);
+        let high = foot + planet.grid().up(foot) * 9000.0;
+        let first = BrickKey::of(planet.grid().locate(high).0);
+        let queries = WorldQueries::new(planet, 2);
+        let budget = queries.shared.budget;
+        let row = |n: i32| -> Vec<_> {
+            let brick = |i| BrickKey {
+                i: first.i + i % 100,
+                j: first.j + n * 10 + i / 100,
+                ..first
+            };
+            (0..1000).map(brick).collect()
+        };
+        let rows = budget as i32 / 1000 * 3 / 2;
+        for n in 0..rows {
+            queries.want(&row(n));
+            while queries.loading() > 0 {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        assert!(queries.resident() <= budget + budget / 4 + 1);
+        let bricks = queries.shared.bricks.read().unwrap();
+        let there = |n: i32| row(n).iter().filter(|key| bricks.contains_key(key)).count();
+        assert_eq!((there(0), there(rows - 1)), (0, 1000));
     }
 
     /// A brick told to be open has no cell in it, and those high over the ground
